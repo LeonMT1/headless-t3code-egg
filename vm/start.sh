@@ -144,7 +144,7 @@ in_vm() {
     T3CODE_HOME=/root/.t3 T3CODE_NO_BROWSER=1 T3CODE_SERVER_BROWSER_SANDBOX=0 \
     T3CODE_ENVIRONMENT_LABEL="${VM_NAME:-T3 VM}" T3CODE_ENVIRONMENT_MACHINE_KIND=cloud \
     T3_VERSION="${T3_VERSION:-latest}" AGENTS="$(chosen_agents)" \
-    "${T3VM_PROOT:-/usr/local/bin/proot}" -r "$SYSTEM" -0 -w /root/projects --kill-on-exit \
+    "${T3VM_PROOT:-/usr/local/bin/proot}" -r "$SYSTEM" -i "${VM_ID:-0:0}" -w /root/projects --kill-on-exit \
       -b /dev -b /proc -b /sys "${limits[@]}" \
       -b /etc/resolv.conf -b /etc/hosts -b /etc/hostname \
       -b "$VM/tmp:/tmp" -b "$VM/home:/root" -b "$HOME_DIR/projects:/root/projects" \
@@ -229,12 +229,14 @@ start_services() {
 }
 
 serve_requests() {
-  local file name
+  local file name id
   for file in "$RUN"/request-*; do
     [ -e "$file" ] || continue
     name="${file##*/request-}"
     rm -f -- "$file"
-    case "$name" in postgres|redis|mariadb) in_vm /opt/t3vm/vm serve "$name" </dev/null & ;; esac
+    id=0:0
+    [ "$name" != postgres ] || id="$(awk -F: '$1 == "postgres" {print $3 ":" $4}' "$SYSTEM/etc/passwd")"
+    case "$name" in postgres|redis|mariadb) VM_ID="$id" in_vm /opt/t3vm/vm serve "$name" </dev/null & ;; esac
   done
 }
 

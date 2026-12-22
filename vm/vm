@@ -120,7 +120,6 @@ address() {
 
 serve() {
   local name="$1" dir="$DATA/$1" bin
-  local as_postgres=(setpriv --reuid postgres --regid postgres --keep-groups)
   exec 9> "$RUN/lock-$name"
   flock -n 9 || exit 0
   exec > "$STATE/$name.log" 2>&1 < /dev/null
@@ -132,10 +131,10 @@ serve() {
       mkdir -p /var/run/postgresql
       chmod 700 "$dir"
       if [ ! -s "$dir/PG_VERSION" ]; then
-        "${as_postgres[@]}" "$bin/initdb" -D "$dir" -U postgres -A trust -E UTF8 --locale=C.UTF-8
+        "$bin/initdb" -D "$dir" -U postgres -A trust -E UTF8 --locale=C.UTF-8
       fi
       rm -f -- "$dir/postmaster.pid"
-      exec "${as_postgres[@]}" "$bin/postgres" -D "$dir" -c listen_addresses=127.0.0.1 ;;
+      exec "$bin/postgres" -D "$dir" -c listen_addresses=127.0.0.1 ;;
     redis)
       echo "$$ TERM" > "$RUN/service-$name"
       exec redis-server --bind 127.0.0.1 --port 6379 --dir "$dir" ;;

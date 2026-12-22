@@ -38,7 +38,7 @@ cat > "$T/bin/proot" <<'S'
 #!/bin/bash
 binds=()
 while :; do case "$1" in
-  -r|-w) shift 2 ;; -b) binds+=("$2"); shift 2 ;; -0|--kill-on-exit) shift ;; *) break ;;
+  -r|-w|-i) shift 2 ;; -b) binds+=("$2"); shift 2 ;; --kill-on-exit) shift ;; *) break ;;
 esac; done
 args=("$@")
 for b in "${binds[@]}"; do case "$b" in

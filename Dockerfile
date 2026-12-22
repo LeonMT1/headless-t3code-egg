@@ -27,8 +27,13 @@ RUN echo 'APT::Sandbox::User "root"; DPkg::Lock::Timeout "600";' > /etc/apt/apt.
 RUN echo 'export PATH=/root/.local/bin:/root/.cargo/bin:/root/.bun/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' > /etc/profile.d/t3vm.sh
 COPY --chmod=755 vm/sudo vm/ps vm/df /usr/local/bin/
 RUN ln -s /opt/t3vm/vm /usr/local/bin/vm
-COPY vm/diskspace.c /opt/
-RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o /usr/local/lib/t3vm-diskspace.so /opt/diskspace.c && rm /opt/diskspace.c
+COPY vm/diskspace.c vm/dumpable.c /opt/
+RUN for name in diskspace dumpable; do \
+      gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o "/usr/local/lib/t3vm-$name.so" "/opt/$name.c" && rm "/opt/$name.c" || exit 1; \
+    done
+RUN dpkg-divert --local --rename --divert /usr/lib/openssh/sftp-server.real --add /usr/lib/openssh/sftp-server
+COPY --chmod=755 vm/sftp-server /usr/lib/openssh/sftp-server
+RUN mkdir -p /usr/libexec && ln -sf /usr/lib/openssh/sftp-server /usr/libexec/sftp-server
 
 FROM ubuntu:24.04 AS archive
 RUN apt-get update && apt-get install -y --no-install-recommends zstd

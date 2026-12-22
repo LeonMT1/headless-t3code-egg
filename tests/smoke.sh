@@ -1,10 +1,11 @@
 #!/bin/bash
 set -u
 IMAGE="$1"
-T="$(mktemp -d)"
+T="$(mktemp -d -p "${RUNNER_TEMP:-/var/tmp}")"
 NAME="t3vm-smoke-$$"
 OUT="$T/console"
 fails=0
+runs=0
 trap 'docker rm -f "$NAME" >/dev/null 2>&1; sudo rm -rf -- "${T:?}"' EXIT
 check() { if "${@:2}"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 wait_for() {
@@ -28,6 +29,20 @@ start() {
 }
 stop() { docker kill --signal SIGINT "$NAME" >/dev/null; wait "$PID"; CODE=$?; exec 9>&-; }
 vm() { echo "run $1" >&9; }
+logs() {
+  df -h "$T"
+  sudo sh -c 'tail -n 40 "$1"/server/.vm/ssh.log "$1"/server/.vm/home/.t3vm/*.log' _ "$T"
+}
+try() {
+  runs=$((runs + 1))
+  vm "{ $3; } && echo run-$runs-ok || echo run-$runs-failed"
+  wait_for "$2" "^run-$runs-(ok|failed)" && grep -q "^run-$runs-ok" "$OUT" && echo "ok    $1" && return
+  echo "FAIL  $1"; fails=$((fails + 1))
+}
+installed() {
+  wait_for "$2" "\\[vm\\] ($1 is $3|Could not install $1|$1 did not start)" && grep -qE "\\[vm\\] $1 is $3" "$OUT" && return
+  echo "FAIL  $1 is $3"; fails=$((fails + 1)); return 1
+}
 
 DIRECT=1
 SECOND_PORT=25566
@@ -42,8 +57,8 @@ password_refused() { ! timeout 20 ssh -p 25566 -o BatchMode=yes -o PubkeyAuthent
 
 mkdir "$T/server"; echo disk_mb=20480 > "$T/server/.vm-limits.properties"; sudo chown -R 988:988 "$T/server"
 start
-check "first start becomes ready" wait_for 1200 "T3 Code is ready"
-[ "$fails" = 0 ] || exit 1
+check "first start becomes ready" wait_for 420 "T3 Code is ready"
+[ "$fails" = 0 ] || { logs; exit 1; }
 check "prints a pairing link" wait_for 60 "http://127.0.0.1:25565/pair#token="
 check "T3 Code answers on the server's port" curl -fsS -o /dev/null http://127.0.0.1:25565/.well-known/t3/environment
 vm 'echo "user=$(id -u) cores=$(nproc) mem=$(free -m | awk "/^Mem/ {print \$2}")"'
@@ -51,13 +66,10 @@ check "VM is root and sees its own limits" wait_for 30 "user=0 cores=2 mem=3072"
 # shellcheck disable=SC2016
 vm 'for i in $(seq 60); do [ -s /run/t3vm/disk ] && break; sleep 1; done; echo "disk=$(df -k --output=size / | tail -n 1 | xargs)"'
 check "VM sees its own disk limit" wait_for 90 "^disk=20971520"
-vm 'grep -q diskspace "/proc/$(cat /run/t3vm/pid)/maps" && echo t3-disk-works'
-check "T3 Code reports that limit too" wait_for 30 "^t3-disk-works"
-vm '[ "$(stat -c %d:%i /proc/pressure/cpu)" = "$(stat -c %d:%i /sys/fs/cgroup/cpu.pressure)" ] && echo own-pressure'
-check "VM sees its own CPU pressure" wait_for 30 "^own-pressure"
+try "T3 Code reports that limit too" 30 'grep -q diskspace "/proc/$(cat /run/t3vm/pid)/maps"'
+try "VM sees its own CPU pressure" 30 '[ "$(stat -c %d:%i /proc/pressure/cpu)" = "$(stat -c %d:%i /sys/fs/cgroup/cpu.pressure)" ]'
 for command in claude codex opencode agy kiro-cli pi muse fx; do
-  vm "$command --version </dev/null >/dev/null && echo $command-works"
-  check "$command runs" wait_for 60 "^$command-works"
+  try "$command runs" 60 "$command --version </dev/null >/dev/null"
 done
 check "SSH login finds t3" ssh_vm 'bash -lc "command -v t3"'
 check "T3 Code's SSH mode would reuse the server" ssh_vm "bash -lc '$OWNER_CHECK'"
@@ -66,20 +78,16 @@ FULL_ACCESS='HOME=$(mktemp -d) claude --dangerously-skip-permissions -p hi </dev
 check "Claude Code allows full access as root" ssh_vm "bash -lc '$FULL_ACCESS'"
 check "SFTP works" bash -c 'echo "ls projects" | timeout 60 sftp -P 25566 "$@" root@127.0.0.1 >/dev/null' _ "${SSH_OPTIONS[@]}"
 check "SSH refuses logins without a key" password_refused
-vm 'sudo apt-get update -qq && sudo apt-get install -y -qq cowsay >/dev/null && dpkg -s cowsay | grep Status && echo apt-works'
-check "apt installs packages" wait_for 240 "^apt-works"
-vm 'cd ~/projects && git init -q demo && cd demo && echo hi > file && git add . && git -c user.name=t -c user.email=t@t commit -qm x && echo git-works'
-check "git works in projects" wait_for 60 "^git-works"
+try "apt installs packages" 240 'sudo apt-get update -qq && sudo apt-get install -y -qq cowsay >/dev/null && dpkg -s cowsay | grep Status'
+try "git works in projects" 60 'cd ~/projects && git init -q demo && cd demo && echo hi > file && git add . && git -c user.name=t -c user.email=t@t commit -qm x'
 check "project files belong to the server's user" test "$(stat -c %u "$T/server/projects/demo/file")" = 988
 echo 'vm install postgres redis mariadb' >&9
-for name in postgres redis mariadb; do wait_for 600 "$name is running"; done
-vm 'sleep 5; psql -h 127.0.0.1 -U postgres -c "create table kept(x int)" && redis-cli set kept yes && mariadb -h 127.0.0.1 -u root -e "create database kept" && echo databases-work'
-check "databases install and answer" wait_for 600 "^databases-work"
-vm 'vm install go rust bun java php && go version && cargo --version && bun --version && javac --version && composer --version && echo languages-work'
-check "languages install" wait_for 900 "^languages-work"
-wait_for 900 "browser is installed"
-vm 'echo "<h1>hi</h1>" > /tmp/page.html && chromium --headless --screenshot=/tmp/page.png file:///tmp/page.html && file /tmp/page.png | grep -q PNG && echo browser-works'
-check "the browser takes a screenshot" wait_for 120 "^browser-works"
+for name in postgres redis mariadb; do installed "$name" 300 running; done
+try "databases install and answer" 60 'psql -h 127.0.0.1 -U postgres -c "create table kept(x int)" && redis-cli set kept yes && mariadb -h 127.0.0.1 -u root -e "create database kept"'
+try "languages install" 900 'vm install go rust bun java php && go version && cargo --version && bun --version && javac --version && composer --version'
+if installed browser 600 installed; then
+  try "the browser takes a screenshot" 120 'echo "<h1>hi</h1>" > /tmp/page.html && chromium --headless --screenshot=/tmp/page.png file:///tmp/page.html && file /tmp/page.png | grep -q PNG'
+fi
 echo github >&9
 check "GitHub sign-in shows a code" wait_for 30 "GitHub sign-in code: [A-Z0-9]{4}-[A-Z0-9]{4}"
 check "GitHub sign-in shows where to enter it" wait_for 30 "https://github.com/login/device"
@@ -90,10 +98,9 @@ SECOND_PORT=
 start
 wait_for 180 "T3 Code is ready"
 check "SSH uses the main port without direct access" timeout 60 ssh -p 25565 "${SSH_OPTIONS[@]}" root@127.0.0.1 true
-wait_for 120 "mariadb is running"
-vm 'psql -h 127.0.0.1 -U postgres -tc "select 1 from kept" && [ "$(redis-cli get kept)" = yes ] && mariadb -h 127.0.0.1 -u root -e "use kept" && echo data-kept'
-check "databases keep their data" wait_for 60 "^data-kept"
-vm 'dpkg -s cowsay >/dev/null && echo still-installed'; check "installed packages persist" wait_for 30 "^still-installed"
+for name in postgres redis mariadb; do installed "$name" 120 running; done
+try "databases keep their data" 60 'psql -h 127.0.0.1 -U postgres -tc "select 1 from kept" && [ "$(redis-cli get kept)" = yes ] && mariadb -h 127.0.0.1 -u root -e "use kept"'
+try "installed packages persist" 30 'dpkg -s cowsay >/dev/null'
 stop
 
-echo; [ "$fails" = 0 ] && echo "All passed." || { echo "$fails failed."; exit 1; }
+echo; [ "$fails" = 0 ] && echo "All passed." || { logs; echo "$fails failed."; exit 1; }
