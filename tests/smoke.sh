@@ -41,7 +41,9 @@ try() {
 }
 installed() {
   wait_for "$2" "\\[vm\\] ($1 is $3|Could not install $1|$1 did not start)" && grep -qE "\\[vm\\] $1 is $3" "$OUT" && return
-  echo "FAIL  $1 is $3"; fails=$((fails + 1)); return 1
+  echo "FAIL  $1 is $3"; fails=$((fails + 1))
+  sudo tail -n 40 "$T/server/.vm/home/.t3vm/install-$1.log"
+  return 1
 }
 
 DIRECT=1
@@ -78,7 +80,7 @@ FULL_ACCESS='HOME=$(mktemp -d) claude --dangerously-skip-permissions -p hi </dev
 check "Claude Code allows full access as root" ssh_vm "bash -lc '$FULL_ACCESS'"
 check "SFTP works" bash -c 'echo "ls projects" | timeout 60 sftp -P 25566 "$@" root@127.0.0.1 >/dev/null' _ "${SSH_OPTIONS[@]}"
 check "SSH refuses logins without a key" password_refused
-try "apt installs packages" 240 'sudo apt-get update -qq && sudo apt-get install -y -qq cowsay >/dev/null && dpkg -s cowsay | grep Status'
+try "apt installs packages" 240 'until sudo apt-get update -qq; do sleep 3; done; sudo apt-get install -y -qq cowsay >/dev/null && dpkg -s cowsay | grep Status'
 try "git works in projects" 60 'cd ~/projects && git init -q demo && cd demo && echo hi > file && git add . && git -c user.name=t -c user.email=t@t commit -qm x'
 check "project files belong to the server's user" test "$(stat -c %u "$T/server/projects/demo/file")" = 988
 echo 'vm install postgres redis mariadb' >&9

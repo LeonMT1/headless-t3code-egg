@@ -211,6 +211,7 @@ cat > "$T/bin/apt-get" <<S
 #!/bin/bash
 echo "\$*" >> "$T/apt-calls"
 [ -e "$T/apt-fails" ] && { echo "E: no such package"; exit 100; }
+[ -e "$T/apt-locked" ] && { rm "$T/apt-locked"; echo "E: Could not get lock /var/lib/apt/lists/lock."; exit 100; }
 [[ "\$*" != *mariadb-server* ]] || cp "$T/bin/fake-mariadb" "$T/bin/mariadbd"
 S
 cat > "$T/bin/fake-mariadb" <<S
@@ -256,8 +257,8 @@ check "keeps the GitHub token out of the console" lacks "$OUT" SECRETTOKEN
 touch "$T/apt-fails"; say "run vm install mariadb nope"
 check "explains a failed install" wait_for "$OUT" "E: no such package"
 rm "$T/apt-fails"; say "mariadb wrong"; check "rejects an unknown extra" wait_for "$OUT" "Unknown command 'mariadb'"
-say mariadb; wait_for "$OUT" "Setup is finished"
-wait_for "$OUT" "mariadb is running: mysql://root@127.0.0.1:3306"
+touch "$T/apt-locked"; say mariadb; wait_for "$OUT" "Setup is finished"
+check "an install waits for another one to finish" wait_for "$OUT" "mariadb is running: mysql://root@127.0.0.1:3306"
 check "rejects unknown names" wait_for "$OUT" "Unknown name 'nope'"
 say status; check "status lists databases" wait_for "$OUT" "Databases: mariadb"
 check "status shows the GitHub user" wait_for "$OUT" "GitHub:    octo"

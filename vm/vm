@@ -16,7 +16,22 @@ forget() { sed -i "/^$2\$/d" "$STATE/$1"; }
 is_service() { [[ " $SERVICES " == *" $1 "* ]]; }
 known() { [[ " $SERVICES $TOOLS " == *" $1 "* ]]; }
 
-apt_install() {
+wait_for_apt() {
+  local out result i
+  out="$(mktemp)" || return 1
+  for ((i = 0; i < 120; i++)); do
+    "$@" 2>&1 | tee "$out"
+    result=$?
+    [ "$result" != 0 ] && grep -qiE 'could not get lock|unable to (lock|acquire)|locked by another process' "$out" || break
+    sleep 5
+  done
+  rm -f -- "$out"
+  return "$result"
+}
+
+apt_install() { wait_for_apt apt_install_once "$@"; }
+
+apt_install_once() {
   export DEBIAN_FRONTEND=noninteractive
   dpkg --configure -a && apt-get update -qq && apt-get install -y -qq --no-install-recommends "$@"
 }
@@ -51,7 +66,7 @@ install_go() {
 }
 
 install_browser() {
-  npx -y playwright@latest install --with-deps chromium || return 1
+  wait_for_apt npx -y playwright@latest install --with-deps chromium || return 1
   mkdir -p "$HOME/.local/bin"
   cat > "$HOME/.local/bin/chromium" <<'S'
 #!/bin/bash
