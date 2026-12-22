@@ -57,6 +57,7 @@ case "$*" in
   *t3.codes*)
     [ ! -e "$D/offline" ] || exit 6
     while [ "$1" != -o ]; do shift; done
+    if [ -e "$D/broken" ]; then echo 'echo "tar: no space" >&2; exit 2' > "$2"; exit; fi
     cat > "$2" <<I
 mkdir -p "\$HOME/.local/bin" "\$HOME/.t3/runtime/versions/9.9.9"
 cp "$D/bin/fake-t3" "\$HOME/.local/bin/t3"
@@ -159,6 +160,12 @@ check "sudo passes on failure" bash -c '! "$0" -- false' "$ROOT/vm/sudo"
 }
 
 part_failures() {
+echo "# failed first install"
+touch "$T/broken"
+start broken
+check "shows why T3 Code could not be installed" wait_for "$OUT" "tar: no space"
+finish; check "stops when T3 Code is missing" test "$CODE" = 1
+rm "$T/broken"
 echo "# rejected request, offline, crash"
 echo rejected > "$T/request"; touch "$T/offline"
 mkdir -p "$T/home/.vm/home/.local/bin"; cp "$T/bin/fake-t3" "$T/home/.vm/home/.local/bin/t3"

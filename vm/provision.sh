@@ -1,17 +1,25 @@
 #!/bin/bash
 set -u -o pipefail
+export TAR_OPTIONS=--no-same-owner
+T3_LOG="$HOME/.t3vm/install-t3.log"
+mkdir -p "$HOME/.t3vm"
 
 say() { printf '[vm] %s\n' "$*"; }
 
 install_t3() {
   local want="${T3_VERSION:-latest}" script
   script="$(mktemp)" || return 1
-  curl -fsSL --retry 3 --max-time 60 -o "$script" https://t3.codes/install.sh || return 1
+  curl -fsSL --retry 3 --max-time 60 -o "$script" https://t3.codes/install.sh 2>"$T3_LOG" || return 1
   case "$want" in
     latest|stable) sh "$script" ;;
     nightly) T3CODE_CHANNEL=nightly sh "$script" ;;
     *) T3CODE_VERSION="$want" sh "$script" ;;
-  esac 2>&1 | { grep -E 'Installing|Installed|t3 install:' || true; }
+  esac 2>&1 | tee "$T3_LOG" | { grep -E 'Installing|Installed' || true; }
+}
+
+show_t3_error() {
+  say "The T3 Code installer failed. Its last output:"
+  grep -v '^[[:space:]]*$' "$T3_LOG" | tail -n 8
 }
 
 prune_t3() {
@@ -50,17 +58,16 @@ install_agent() {
 say "Checking T3 Code (${T3_VERSION:-latest})..."
 if install_t3; then
   prune_t3
-elif command -v t3 >/dev/null 2>&1; then
+elif show_t3_error; command -v t3 >/dev/null 2>&1; then
   say "T3 Code update failed. Starting the installed version."
 else
-  say "T3 Code could not be installed. Check T3_VERSION and the node's internet access."
+  say "T3 Code could not be installed. The reason is above. If it is unclear, check the disk limit, internet access and T3_VERSION."
   exit 1
 fi
 
 for agent in $AGENTS; do install_agent "$agent"; done
 
 note="${0%/*}/agent-note.md"
-mkdir -p "$HOME/.t3vm"
 for file in .claude/CLAUDE.md .codex/AGENTS.md .config/opencode/AGENTS.md .pi/agent/AGENTS.md .gemini/GEMINI.md .kiro/steering/vm.md; do
   grep -qsxF "$file" "$HOME/.t3vm/noted" && continue
   mkdir -p "$HOME/${file%/*}"
