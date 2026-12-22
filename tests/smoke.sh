@@ -18,7 +18,7 @@ wait_for() {
 start() {
   rm -f "$T/in"; mkfifo "$T/in"; : > "$OUT"
   docker run --rm -i --name "$NAME" --user 988:988 --read-only --tmpfs /tmp:rw,exec,nosuid,size=100M \
-    --security-opt no-new-privileges --memory 3g --cpus 2 --pids-limit 2048 \
+    --security-opt no-new-privileges "${KERNEL[@]}" --memory 3g --cpus 2 --pids-limit 2048 \
     --cap-drop setpcap --cap-drop mknod --cap-drop audit_write --cap-drop net_raw --cap-drop dac_override \
     --cap-drop fowner --cap-drop fsetid --cap-drop net_bind_service --cap-drop sys_chroot --cap-drop setfcap \
     --cap-drop sys_ptrace \
@@ -46,6 +46,7 @@ installed() {
   return 1
 }
 
+KERNEL=()
 DIRECT=1
 SECOND_PORT=25566
 AGENT_SWITCHES=()
@@ -95,10 +96,18 @@ check "GitHub sign-in shows a code" wait_for 30 "GitHub sign-in code: [A-Z0-9]{4
 check "GitHub sign-in shows where to enter it" wait_for 30 "https://github.com/login/device"
 stop; check "stops cleanly" test "$CODE" = 0
 
+curl -fsSL --retry 3 https://raw.githubusercontent.com/moby/profiles/main/seccomp/default.json \
+  | jq '.syscalls |= (map(.names -= ["fchmodat2"]) + [{names: ["fchmodat2"], action: "SCMP_ACT_ERRNO", errnoRet: 38}])' > "$T/old-kernel.json"
+KERNEL=(--security-opt "seccomp=$T/old-kernel.json")
+sudo rm -rf -- "$T/server/.vm/home/.t3/runtime/versions"
 DIRECT=0
 SECOND_PORT=
 start
-wait_for 180 "T3 Code is ready"
+check "T3 Code installs on kernels before 6.6" wait_for 180 "T3 Code is ready"
+# shellcheck disable=SC2016
+UNPACK='cd "$(mktemp -d)" && mkdir -m 777 d && tar -cf a.tar d && rmdir d && tar -xf a.tar && [ "$(stat -c %a d)" = 777 ]'
+try "tar sets folder permissions there" 30 "$UNPACK"
+try "which needs our helper" 30 "mv /etc/ld.so.preload /root/preload; ( $UNPACK ); result=\$?; mv /root/preload /etc/ld.so.preload; [ \$result != 0 ]"
 check "SSH uses the main port without direct access" timeout 60 ssh -p 25565 "${SSH_OPTIONS[@]}" root@127.0.0.1 true
 for name in postgres redis mariadb; do installed "$name" 120 running; done
 try "databases keep their data" 60 'psql -h 127.0.0.1 -U postgres -tc "select 1 from kept" && [ "$(redis-cli get kept)" = yes ] && mariadb -h 127.0.0.1 -u root -e "use kept"'
