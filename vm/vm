@@ -22,7 +22,8 @@ wait_for_apt() {
   for ((i = 0; i < 120; i++)); do
     "$@" 2>&1 | tee "$out"
     result=$?
-    [ "$result" != 0 ] && grep -qiE 'could not get lock|unable to (lock|acquire)|locked by another process' "$out" || break
+    [ "$result" != 0 ] || break
+    grep -qiE 'could not get lock|unable to (lock|acquire)|locked by another process' "$out" || break
     sleep 5
   done
   rm -f -- "$out"

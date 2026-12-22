@@ -22,7 +22,8 @@ RUN set -eu; \
     tar -xJf /opt/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
       --exclude='*/CHANGELOG.md' --exclude='*/README.md' --exclude='*/LICENSE'; \
     rm /opt/node.tar.xz
-RUN echo 'APT::Sandbox::User "root"; DPkg::Lock::Timeout "600";' > /etc/apt/apt.conf.d/99t3vm \
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+ && echo 'APT::Sandbox::User "root"; DPkg::Lock::Timeout "600"; APT::Keep-Downloaded-Packages "false";' > /etc/apt/apt.conf.d/99t3vm \
  && printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod 755 /usr/sbin/policy-rc.d
 RUN echo 'export PATH=/root/.local/bin:/root/.cargo/bin:/root/.bun/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' > /etc/profile.d/t3vm.sh
 COPY --chmod=755 vm/sudo vm/ps vm/df /usr/local/bin/
