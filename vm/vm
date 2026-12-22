@@ -1,0 +1,277 @@
+#!/bin/bash
+set -u -o pipefail
+
+RUN="${T3VM_RUN:-/run/t3vm}"
+STATE="$HOME/.t3vm"
+DATA="$STATE/data"
+SERVICES="postgres redis mariadb"
+TOOLS="browser bun go rust java php"
+mkdir -p "$STATE" "$DATA"
+touch "$STATE/tools" "$STATE/services"
+
+say() { printf '[vm] %s\n' "$*"; }
+listed() { grep -qx -- "$2" "$STATE/$1"; }
+remember() { listed "$1" "$2" || echo "$2" >> "$STATE/$1"; }
+forget() { sed -i "/^$2\$/d" "$STATE/$1"; }
+is_service() { [[ " $SERVICES " == *" $1 "* ]]; }
+known() { [[ " $SERVICES $TOOLS " == *" $1 "* ]]; }
+
+apt_install() {
+  export DEBIAN_FRONTEND=noninteractive
+  dpkg --configure -a && apt-get update -qq && apt-get install -y -qq --no-install-recommends "$@"
+}
+
+have() {
+  case "$1" in
+    postgres) compgen -G '/usr/lib/postgresql/*/bin/postgres' ;;
+    redis) command -v redis-server ;;
+    mariadb) command -v mariadbd ;;
+    browser) compgen -G "$HOME/.cache/ms-playwright/chromium-*/chrome-linux*/chrome" && dpkg -s libnss3 ;;
+    rust) command -v cargo ;;
+    java) command -v javac ;;
+    *) command -v "$1" ;;
+  esac >/dev/null 2>&1
+}
+
+install_go() {
+  local arch file sum tmp
+  arch="$(dpkg --print-architecture)"
+  tmp="$(mktemp -d)" || return 1
+  read -r file sum < <(curl -fsSL --retry 3 'https://go.dev/dl/?mode=json' \
+    | jq -r --arg arch "$arch" '.[0].files[] | select(.os == "linux" and .arch == $arch and .kind == "archive") | "\(.filename) \(.sha256)"')
+  [ -n "$file" ] && curl -fsSL --retry 3 -o "$tmp/go.tar.gz" "https://go.dev/dl/$file" \
+    && echo "$sum  $tmp/go.tar.gz" | sha256sum -c --quiet - \
+    && tar -xzf "$tmp/go.tar.gz" -C "$tmp" --no-same-owner \
+    && mkdir -p "$HOME/.local/share" "$HOME/.local/bin" && rm -rf -- "${HOME:?}/.local/share/go" \
+    && mv "$tmp/go" "$HOME/.local/share/go" \
+    && ln -sf ../share/go/bin/go ../share/go/bin/gofmt "$HOME/.local/bin/"
+  local result=$?
+  rm -rf -- "${tmp:?}"
+  return "$result"
+}
+
+install_browser() {
+  npx -y playwright@latest install --with-deps chromium || return 1
+  mkdir -p "$HOME/.local/bin"
+  cat > "$HOME/.local/bin/chromium" <<'S'
+#!/bin/bash
+browser="$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | sort -V | tail -n 1)"
+exec "$browser" --no-sandbox --disable-dev-shm-usage "$@"
+S
+  chmod +x "$HOME/.local/bin/chromium"
+}
+
+install_files() {
+  case "$1" in
+    postgres)
+      mkdir -p /etc/postgresql-common
+      echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf
+      apt_install postgresql postgresql-contrib \
+        && ln -sf /usr/lib/postgresql/*/bin/{psql,createdb,dropdb,createuser,pg_dump,pg_restore,pg_isready} /usr/local/bin/ ;;
+    redis) apt_install redis-server ;;
+    mariadb) apt_install mariadb-server mariadb-client ;;
+    browser) install_browser ;;
+    bun) curl -fsSL --retry 3 https://bun.sh/install | bash ;;
+    go) install_go ;;
+    rust) curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --no-modify-path ;;
+    java) apt_install openjdk-21-jdk-headless maven ;;
+    php) apt_install php-cli php-{bcmath,curl,gd,intl,mbstring,mysql,pgsql,sqlite3,xml,zip} composer ;;
+  esac
+}
+
+install_one() {
+  local log="$STATE/install-$1.log"
+  if ! have "$1"; then
+    say "Installing $1..."
+    install_files "$1" </dev/null >"$log" 2>&1
+    hash -r
+    if ! have "$1"; then
+      say "Could not install $1. Full log: $log"
+      tail -n 5 "$log"
+      return 1
+    fi
+  fi
+  remember tools "$1"
+  say "$1 is installed."
+  if is_service "$1"; then start_service "$1"; fi
+}
+
+running() {
+  local pid=""
+  [ -r "$RUN/service-$1" ] && read -r pid _ < "$RUN/service-$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+answers() {
+  case "$1" in
+    postgres) pg_isready -q -h 127.0.0.1 ;;
+    redis) [ "$(redis-cli -h 127.0.0.1 ping)" = PONG ] ;;
+    mariadb) mariadb-admin -h 127.0.0.1 -u root ping ;;
+  esac >/dev/null 2>&1
+}
+
+address() {
+  case "$1" in
+    postgres) echo "postgresql://postgres@127.0.0.1:5432/postgres" ;;
+    redis) echo "redis://127.0.0.1:6379" ;;
+    mariadb) echo "mysql://root@127.0.0.1:3306" ;;
+  esac
+}
+
+serve() {
+  local name="$1" dir="$DATA/$1" bin
+  local as_postgres=(setpriv --reuid postgres --regid postgres --keep-groups)
+  exec 9> "$RUN/lock-$name"
+  flock -n 9 || exit 0
+  exec > "$STATE/$name.log" 2>&1 < /dev/null
+  mkdir -p "$dir"
+  case "$name" in
+    postgres)
+      echo "$$ INT" > "$RUN/service-$name"
+      bin="$(compgen -G '/usr/lib/postgresql/*/bin' | sort -V | tail -n 1)"
+      mkdir -p /var/run/postgresql
+      chmod 700 "$dir"
+      if [ ! -s "$dir/PG_VERSION" ]; then
+        "${as_postgres[@]}" "$bin/initdb" -D "$dir" -U postgres -A trust -E UTF8 --locale=C.UTF-8
+      fi
+      rm -f -- "$dir/postmaster.pid"
+      exec "${as_postgres[@]}" "$bin/postgres" -D "$dir" -c listen_addresses=127.0.0.1 ;;
+    redis)
+      echo "$$ TERM" > "$RUN/service-$name"
+      exec redis-server --bind 127.0.0.1 --port 6379 --dir "$dir" ;;
+    mariadb)
+      echo "$$ TERM" > "$RUN/service-$name"
+      mkdir -p /run/mysqld
+      if [ ! -d "$dir/mysql" ]; then
+        mariadb-install-db --user=root --datadir="$dir" --auth-root-authentication-method=normal --skip-test-db
+      fi
+      exec mariadbd --user=root --datadir="$dir" --bind-address=127.0.0.1 ;;
+  esac
+}
+
+start_service() {
+  local name="$1" i
+  if ! running "$name"; then
+    rm -f -- "$RUN/service-$name"
+    : > "$RUN/request-$name"
+  fi
+  for ((i = 0; i < 180; i++)); do
+    if running "$name" && answers "$name"; then
+      remember services "$name"
+      say "$name is running: $(address "$name")"
+      return 0
+    fi
+    if [ -e "$RUN/service-$name" ] && ! running "$name"; then break; fi
+    sleep 0.5
+  done
+  say "$name did not start. Full log: $STATE/$name.log"
+  tail -n 5 "$STATE/$name.log"
+  return 1
+}
+
+stop_service() {
+  local pid signal i
+  forget services "$1"
+  if running "$1"; then
+    read -r pid signal < "$RUN/service-$1"
+    kill "-$signal" "$pid"
+    for ((i = 0; i < 60; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    if kill -0 "$pid" 2>/dev/null; then say "$1 is still stopping."; return 1; fi
+  fi
+  rm -f -- "$RUN/service-$1"
+  say "$1 is stopped. Its data is kept."
+}
+
+list() {
+  local name state
+  for name in $SERVICES $TOOLS; do
+    state="not installed"
+    if have "$name"; then
+      state=installed
+      if is_service "$name"; then
+        state=stopped
+        if running "$name"; then state="running   $(address "$name")"; fi
+      fi
+    fi
+    printf '%-10s %s\n' "$name" "$state"
+  done
+}
+
+github() {
+  local user name email
+  if ! gh auth token --hostname github.com >/dev/null 2>&1; then
+    gh auth login --hostname github.com --git-protocol https --web --scopes workflow </dev/null 2>&1 \
+      | sed -un -e 's/^.*one-time code: *\([A-Z0-9-]*\).*/[vm] GitHub sign-in code: \1/p' \
+          -e 's/^.*web browser: *\(http.*\)/[vm] Enter it within 15 minutes at \1/p' -e 's/^\(failed.*\)/[vm] \1/p'
+  fi
+  if ! user="$(gh api user --jq '[.login, .name // .login, "\(.id)+\(.login)@users.noreply.github.com"] | @tsv' 2>/dev/null)"; then
+    say "GitHub sign-in did not finish. Run 'vm github' to try again."
+    return 1
+  fi
+  IFS=$'\t' read -r user name email <<<"$user"
+  gh auth setup-git --hostname github.com
+  git config --global user.name >/dev/null || git config --global user.name "$name"
+  git config --global user.email >/dev/null || git config --global user.email "$email"
+  say "Signed in to GitHub as $user. Git and gh can use this account."
+}
+
+boot() {
+  local name tools services
+  mapfile -t tools < "$STATE/tools"
+  mapfile -t services < "$STATE/services"
+  for name in "$@" "${tools[@]}"; do
+    have "$name" || install_one "$name"
+  done
+  for name in "${services[@]}"; do
+    if have "$name"; then start_service "$name"; fi
+  done
+}
+
+usage() {
+  cat <<U
+Installs databases, languages and a browser in this VM.
+
+  vm list                 Show what is available, installed and running
+  vm install <name>...    Install, and start it if it is a database
+  vm start <database>     Start a database now and on every VM start
+  vm stop <database>      Stop a database and keep it off. Its data is kept
+  vm github               Sign in to GitHub with a one-time code
+
+Databases: $SERVICES
+Tools:     $TOOLS
+
+Databases listen inside this VM only and need no password.
+U
+}
+
+action="${1:-help}"
+[ $# = 0 ] || shift
+case "$action" in
+  install|start|stop)
+    [ $# -gt 0 ] || { usage; exit 2; }
+    failed=0
+    for name in "$@"; do
+      if ! known "$name"; then
+        say "Unknown name '$name'. Available: $SERVICES $TOOLS"
+        failed=1
+      elif [ "$action" = install ]; then
+        install_one "$name" || failed=1
+      elif ! is_service "$name"; then
+        say "$name is not a database, so there is nothing to $action."
+        failed=1
+      elif [ "$action" = stop ]; then
+        stop_service "$name" || failed=1
+      elif have "$name"; then
+        start_service "$name" || failed=1
+      else
+        install_one "$name" || failed=1
+      fi
+    done
+    exit "$failed" ;;
+  known) for name in "$@"; do known "$name" || exit 1; done ;;
+  list|github) "$action" ;;
+  boot) boot "$@" ;;
+  serve) serve "$1" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac

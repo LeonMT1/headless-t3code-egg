@@ -1,0 +1,194 @@
+{
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-22T00:00:00+00:00",
+    "name": "headless-t3code-egg",
+    "author": "LeonMT1@users.noreply.github.com",
+    "description": "A Linux VM for AI coding agents, controlled from T3 Code. Start the server and follow the setup in the console.",
+    "features": null,
+    "docker_images": {
+        "Ubuntu 24.04": "ghcr.io/leonmt1/headless-t3code-egg:latest"
+    },
+    "file_denylist": [
+        "/.vm",
+        "/.vm-limits.properties"
+    ],
+    "startup": "/opt/t3vm/start.sh",
+    "config": {
+        "files": "{\".vm-limits.properties\": {\"parser\": \"properties\", \"find\": {\"disk_mb\": \"{{server.build.disk}}\"}}}",
+        "startup": "{\"done\": \"T3 Code is ready\"}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\nmkdir -p /mnt/server/projects\nrm -rf -- /mnt/server/.vm/system /mnt/server/.vm/system.new\necho \"Done. The Linux system is set up on the first start.\"\n",
+            "container": "ghcr.io/leonmt1/headless-t3code-egg:latest",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "T3 Account Email",
+            "description": "The email of your T3 account. On start, this machine asks to join it, and you approve that in T3 Code under account menu > T3 Connect. Check the address: whoever owns it can control this machine. Left empty, the setup in the console asks for it.",
+            "env_variable": "T3_EMAIL",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|email|max:191",
+            "field_type": "text"
+        },
+        {
+            "name": "Machine Name",
+            "description": "The name shown in T3 Code.",
+            "env_variable": "VM_NAME",
+            "default_value": "T3 VM",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:60",
+            "field_type": "text"
+        },
+        {
+            "name": "Install Claude Code",
+            "description": "Anthropic's agent. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_CLAUDE",
+            "default_value": "1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install Codex",
+            "description": "OpenAI's agent. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_CODEX",
+            "default_value": "1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install OpenCode",
+            "description": "Open source agent for many model providers. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_OPENCODE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install Antigravity",
+            "description": "Google's agent. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_ANTIGRAVITY",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install Kiro",
+            "description": "Amazon's agent. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_KIRO",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install Pi",
+            "description": "Minimal, extensible agent. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_PI",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install Muse Code",
+            "description": "Meta's agent. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_MUSE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install fx",
+            "description": "Agent with several model backends. 1 installs it on the next start, 0 skips it. Turning it off later does not remove it.",
+            "env_variable": "INSTALL_FX",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Install Browser",
+            "description": "Chromium, so agents can open, test and screenshot websites. 1 installs it in the background on the next start, 0 skips it. Needs about 1 GB of disk.",
+            "env_variable": "INSTALL_BROWSER",
+            "default_value": "1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "T3 Code Version",
+            "description": "latest, nightly, or an exact version such as 0.1.17. Applied on every start.",
+            "env_variable": "T3_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:40|regex:/^[0-9A-Za-z.-]+$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Direct Access",
+            "description": "1 also opens T3 Code on the server's port, for pairing without T3 Connect. The port speaks plain HTTP, so put it behind HTTPS or a VPN.",
+            "env_variable": "DIRECT_ACCESS",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        },
+        {
+            "name": "Public URL",
+            "description": "Only for Direct Access: the address your devices use, such as https://vm.example.com. Empty uses the server's IP and port.",
+            "env_variable": "PUBLIC_URL",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|url|max:191",
+            "field_type": "text"
+        },
+        {
+            "name": "SSH Public Key",
+            "description": "Turns on SSH. Paste one public key, such as ssh-ed25519 AAAA... Never paste a private key. SSH gives full access to this machine.",
+            "env_variable": "SSH_KEY",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:1000",
+            "field_type": "text"
+        },
+        {
+            "name": "SSH Port",
+            "description": "Empty uses the server's main port. Only needed together with Direct Access: a second port assigned to this server under Network.",
+            "env_variable": "SSH_PORT",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|integer|between:1024,65535",
+            "field_type": "text"
+        }
+    ]
+}

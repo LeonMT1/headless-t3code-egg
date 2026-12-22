@@ -1,0 +1,313 @@
+#!/bin/bash
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ $# = 0 ]; then
+  pids=(); logs="$(mktemp -d)"; failed=0
+  for part in lifecycle failures ssh tools access; do "$0" "$part" > "$logs/$part" 2>&1 & pids+=($!); done
+  for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+  cat "$logs"/*; rm -rf -- "${logs:?}"
+  [ "$failed" = 0 ] && echo "All passed." || echo "Some tests failed."
+  exit "$failed"
+fi
+
+T="$(mktemp -d)"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf -- "${T:?}"' EXIT
+fails=0
+check() { if "${@:2}"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
+has() { grep -qF -- "$2" "$1"; }
+lacks() { ! has "$1" "$2"; }
+wait_for() { local i; for ((i = 0; i < 100; i++)); do has "$1" "$2" && return 0; sleep 0.2; done; echo "--- $1"; cat "$1"; return 1; }
+
+mkdir -p "$T/bin" "$T/dist" "$T/sys/etc/skel" "$T/cgroup"
+echo 'skel' | tee "$T/sys/etc/skel/.bashrc" > "$T/sys/etc/skel/.profile"
+tar -C "$T/sys" -cf "$T/dist/system.tar.zst" .
+cp "$ROOT/vm/provision.sh" "$ROOT/vm/vm" "$ROOT/vm/agent-note.md" "$T/dist/"
+echo $((3 * 1024 * 1024 * 1024)) > "$T/cgroup/memory.max"
+echo $((1024 * 1024 * 1024)) > "$T/cgroup/memory.current"
+echo 'inactive_file 536870912' > "$T/cgroup/memory.stat"
+echo '150000 100000' > "$T/cgroup/cpu.max"
+echo "some avg10=0" > "$T/cgroup/cpu.pressure"
+echo 512 > "$T/cgroup/pids.max"; echo 42 > "$T/cgroup/pids.current"
+
+cat > "$T/bin/zstd" <<'S'
+#!/bin/sh
+shift; exec cat "$@"
+S
+cat > "$T/bin/proot" <<'S'
+#!/bin/bash
+binds=()
+while :; do case "$1" in
+  -r|-w) shift 2 ;; -b) binds+=("$2"); shift 2 ;; -0|--kill-on-exit) shift ;; *) break ;;
+esac; done
+args=("$@")
+for b in "${binds[@]}"; do case "$b" in
+  *:/run/t3vm|*:/opt/t3vm/provision.sh|*:/opt/t3vm/vm) args=("${args[@]//"${b##*:}"/"${b%%:*}"}") ;;&
+  *:/run/t3vm) export T3VM_RUN="${b%%:*}" ;;
+  *:/root) export HOME="${b%%:*}" ;;
+esac; done
+export PATH="$HOME/.local/bin:$(dirname "$0"):/usr/bin:/bin"
+"${args[@]}"
+S
+cat > "$T/bin/curl" <<'S'
+#!/bin/bash
+D="$(dirname "$0")/.."
+case "$*" in
+  *well-known*) [ -e "$D/healthy" ] ;;
+  *t3.codes*)
+    [ ! -e "$D/offline" ] || exit 6
+    while [ "$1" != -o ]; do shift; done
+    cat > "$2" <<I
+mkdir -p "\$HOME/.local/bin" "\$HOME/.t3/runtime/versions/9.9.9"
+cp "$D/bin/fake-t3" "\$HOME/.local/bin/t3"
+echo "Installed T3 Code 9.9.9 (\${T3CODE_VERSION:-\${T3CODE_CHANNEL:-stable}})"
+I
+    ;;
+  *claude.ai*) echo 'printf "#!/bin/sh\n" > "$HOME/.local/bin/claude"; chmod +x "$HOME/.local/bin/claude"' ;;
+esac
+S
+cat > "$T/bin/fake-t3" <<S
+#!/bin/bash
+echo "\$*" >> "$T/t3-calls"
+case "\$*" in
+  --version) echo "t3 v9.9.9" ;;
+  serve*) trap 'echo graceful > "$T/t3-stopped"; exit 0' TERM
+    env > "$T/t3-env"; echo "Token: STARTUPTOKEN"; touch "$T/healthy"; while :; do sleep 0.1; done ;;
+  "status --json") echo '{"connect": {"enabled": false}}' ;;
+  "connect --for"*) printf 'noise\n{\n"status":"pending","code":"AB-12","for":"y***@example.com"\n}\n' ;;
+  "connect request status"*) printf '{"status":"%s","code":"AB-12","for":"y***@example.com"}\n' "\$(cat "$T/request" 2>/dev/null || echo pending)" ;;
+  "auth pairing create"*) printf '{\n"pairUrl": "%s/pair#token=XYZ"\n}\n' "\$5" ;;
+esac
+S
+ln -s "$T/dist/vm" "$T/bin/vm"
+cat > "$T/bin/dropbear" <<S
+#!/bin/bash
+echo "\$*" > "$T/dropbear-calls"; trap 'exit 0' TERM; while :; do sleep 0.1; done
+S
+cat > "$T/bin/dropbearkey" <<'S'
+#!/bin/sh
+[ "$1" = -y ] && echo "Fingerprint: SHA256:FAKE" || :
+S
+command -v jq >/dev/null || cat > "$T/bin/jq" <<'S'
+#!/usr/bin/python3
+import json, sys
+try: value = json.load(sys.stdin)
+except ValueError: sys.exit(0 if "-r" in sys.argv else 4)
+path, _, default = sys.argv[2].partition(" // ")
+for key in path.strip(".").split("."): value = (value or {}).get(key)
+if sys.argv[1] == "-e": sys.exit(0 if value else 1)
+if value is None: value = None if default == "empty" else json.loads(default)
+if value is not None: print(value)
+S
+chmod +x "$T"/bin/*
+
+start() {
+  OUT="$T/$1.out"; mkfifo "$T/$1.in"; rm -f "$T/healthy" "$T/t3-stopped" "$T/t3-calls"
+  env --default-signal=INT PATH="$T/bin:$PATH" T3VM_PROOT="$T/bin/proot" T3VM_HOME="$T/home" T3VM_DIST="$T/dist" T3VM_CGROUP="$T/cgroup" \
+    SERVER_IP=203.0.113.5 SERVER_PORT=25565 SECRET_PANEL_VAR=leak "${@:2}" "$ROOT/vm/start.sh" < "$T/$1.in" > "$OUT" 2>&1 &
+  PID=$!; exec 9> "$T/$1.in"
+}
+say() { echo "$1" >&9; }
+finish() { wait "$PID"; CODE=$?; exec 9>&-; }
+
+run_dir() { RUN_DIR="$(sed -n 's/^PROOT_TMP_DIR=//p' "$T/t3-env")"; }
+
+part_lifecycle() {
+echo "# first start"
+mkdir -p "$T/home/.vm/home/.t3/runtime/versions/1.0.0"
+echo "disk_mb=20480" > "$T/home/.vm-limits.properties"
+start first INSTALL_CLAUDE=1 INSTALL_CODEX=0 T3_EMAIL=you@example.com
+wait_for "$OUT" "T3 Code is ready"
+run_dir
+check "asks to join the account and shows the code" wait_for "$OUT" "the code is AB-12"
+check "counts a part of a core as one" has "$OUT" "2 CPU core(s)"
+check "warns about a low process limit" has "$OUT" "only 512 processes"
+check "listens on loopback only by default" has "$T/t3-calls" "serve --host 127.0.0.1 --port 3773"
+check "keeps panel variables out of the VM" lacks "$T/t3-env" SECRET_PANEL_VAR
+check "skips agents that are off" lacks "$OUT" "Installing codex"
+check "SSH stays off without a key" test ! -e "$T/dropbear-calls"
+check "removes old T3 Code versions" test ! -e "$T/home/.vm/home/.t3/runtime/versions/1.0.0"
+check "keeps pairing tokens out of the console" lacks "$OUT" STARTUPTOKEN
+check "keeps the VM's files private" test "$(stat -c %a "$T/home/.vm")" = 700
+check "reports free memory without cache" grep -q 'MemAvailable: *2621440 kB' "$RUN_DIR/meminfo"
+say status; check "status shows usage" wait_for "$OUT" "512 of 3072 MB"
+say status; check "status shows the panel's disk limit" wait_for "$OUT" "of 20480 MB"
+say pair; check "pair explains that direct access is off" wait_for "$OUT" "Direct access is off"
+kill -INT "$PID"; finish
+check "T3 Code got to shut down" test -e "$T/t3-stopped"
+
+echo "# restart"
+start second T3_EMAIL=you@example.com T3_VERSION=1.2.3
+wait_for "$OUT" "the code is AB-12"
+check "does not file a second request" lacks "$T/t3-calls" "connect --for"
+check "installs an exact version" has "$OUT" "(1.2.3)"
+check "tells agents about the vm command, once" test "$(grep -c "vm help" "$T/home/.vm/home/.claude/CLAUDE.md")" = 1
+say stop; finish; check "the stop command works" test "$CODE" = 0
+
+echo "# disk space stand-in"
+if command -v gcc >/dev/null && gcc -Wall -Wextra -Werror -shared -fPIC -o "$T/disk.so" "$ROOT/vm/diskspace.c"; then
+  limited_df() { T3VM_DISK_FILE="$T/disk" LD_PRELOAD="$T/disk.so" df -k --output=size,used "$1" | tail -n 1 | xargs; }
+  echo "1048576 262144" > "$T/disk"
+  check "df shows the limit" test "$(limited_df /)" = "1048576 262144"
+  check "df leaves RAM disks alone" test "$(limited_df /dev/shm)" = "$(df -k --output=size,used /dev/shm | tail -n 1 | xargs)"
+  rm "$T/disk"; check "df works without a limit" test "$(limited_df / | cut -d' ' -f1)" = "$(df -k --output=size / | tail -n 1 | xargs)"
+else check "compiles vm/diskspace.c" false; fi
+
+echo "# sudo stand-in"
+check "sudo runs the command" test "$("$ROOT/vm/sudo" -E -u root A=1 sh -c 'echo $A')" = 1
+check "sudo passes on failure" bash -c '! "$0" -- false' "$ROOT/vm/sudo"
+}
+
+part_failures() {
+echo "# rejected request, offline, crash"
+echo rejected > "$T/request"; touch "$T/offline"
+mkdir -p "$T/home/.vm/home/.local/bin"; cp "$T/bin/fake-t3" "$T/home/.vm/home/.local/bin/t3"
+echo you@example.com > "$T/home/.vm/connect-email"
+start third DIRECT_ACCESS=1 T3_EMAIL=you@example.com PUBLIC_URL=https://vm.example.com
+wait_for "$OUT" "https://vm.example.com/pair#token=XYZ"
+check "does not repeat a rejected request" lacks "$T/t3-calls" "connect --for"
+check "starts offline with the installed version" has "$OUT" "Starting the installed version"
+run_dir
+kill -KILL "$(cat "$RUN_DIR/pid")"; finish
+check "reports a T3 Code crash as a crash" test "$CODE" = 1
+}
+
+part_ssh() {
+echo "# SSH"
+KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPanelKey me@laptop"
+mkdir -p "$T/home/.vm/home/.ssh"
+printf 'ssh-ed25519 OLD t3vm-panel\nssh-ed25519 MINE own\n' > "$T/home/.vm/home/.ssh/authorized_keys"
+start fourth SSH_KEY="$KEY" SSH_PORT=25566
+check "prints the host key" wait_for "$OUT" "SHA256:FAKE"
+check "replaces the old panel key and keeps others" test "$(cut -d' ' -f2 "$T/home/.vm/home/.ssh/authorized_keys" | xargs)" = "MINE AAAAC3NzaC1lZDI1NTE5AAAAIPanelKey"
+say stop; finish
+start fifth SSH_KEY='command="x" ssh-ed25519 AAAA' SSH_PORT=25566
+check "rejects a key with options" wait_for "$OUT" "SSH is off: the SSH key"
+say stop; finish
+start sixth SSH_KEY="$KEY"
+wait_for "$OUT" "ssh -p 25565 root@203.0.113.5"
+say setup; wait_for "$OUT" "SETUP - How"
+say direct; wait_for "$OUT" "SETUP - Direct access"; say default
+wait_for "$OUT" "direct access uses port 25565"
+say 25566; check "SSH moves to the second port" wait_for "$OUT" "ssh -p 25566 root@203.0.113.5"
+say "direct off"; wait_for "$OUT" "Direct access is off."
+say stop; finish
+rm -f "$T/home/.vm/settings"
+start sixth-b SSH_KEY="$KEY" SSH_PORT=25565 DIRECT_ACCESS=1
+check "rejects the main port" wait_for "$OUT" "SSH is off: T3 Code uses port 25565"
+say stop; finish
+}
+
+part_tools() {
+echo "# databases, tools and GitHub"
+cat > "$T/bin/apt-get" <<S
+#!/bin/bash
+echo "\$*" >> "$T/apt-calls"
+[ -e "$T/apt-fails" ] && { echo "E: no such package"; exit 100; }
+[[ "\$*" != *mariadb-server* ]] || cp "$T/bin/fake-mariadb" "$T/bin/mariadbd"
+S
+cat > "$T/bin/fake-mariadb" <<S
+#!/bin/bash
+echo started >> "$T/mariadb-calls"; touch "$T/mariadb-up"
+trap 'rm "$T/mariadb-up"; echo stopped >> "$T/mariadb-calls"; exit 0' TERM; while :; do sleep 0.1; done
+S
+cat > "$T/bin/mariadb-admin" <<S
+#!/bin/bash
+[ -e "$T/mariadb-up" ]
+S
+printf '#!/bin/sh\n' > "$T/bin/mariadb-install-db"
+cat > "$T/bin/gh" <<S
+#!/bin/bash
+hosts="\$HOME/.config/gh/hosts.yml"
+case "\$*" in
+  "auth token"*) [ -e "\$hosts" ] ;;
+  "auth login"*) echo "! First copy your one-time code: AB12-CD34" >&2; echo "Open this URL to continue in your web browser: https://github.com/login/device" >&2
+    [ ! -e "$T/gh-denied" ] || { echo "failed to authenticate via web browser: denied" >&2; exit 1; }
+    mkdir -p "\${hosts%/*}"; printf 'github.com:\n    user: octo\n    oauth_token: SECRETTOKEN\n' > "\$hosts" ;;
+  "api user"*) [ -e "\$hosts" ] && printf 'octo\tOcto Cat\t1+octo@users.noreply.github.com\n' ;;
+esac
+S
+printf '#!/bin/sh\n' > "$T/bin/dpkg"
+chmod +x "$T"/bin/*
+touch "$T/gh-denied"
+start seventh
+wait_for "$OUT" "SETUP - How do you want"
+say nonsense; check "a wrong answer gets a hint" wait_for "$OUT" "Unknown command 'nonsense'"
+say connect; wait_for "$OUT" "SETUP - T3 Connect"
+say nonsense; check "rejects a wrong email" wait_for "$OUT" "'nonsense' is not an email address"
+say status; check "commands work during setup" wait_for "$OUT" "Memory:"
+say you@example.com; wait_for "$OUT" "the code is AB-12"
+wait_for "$OUT" "SETUP - GitHub"
+check "GitHub waits for a yes" lacks "$OUT" "sign-in code"
+say yes
+wait_for "$OUT" "GitHub sign-in code: AB12-CD34"
+check "reports a refused sign-in" wait_for "$OUT" "GitHub sign-in did not finish"
+check "setup goes on after GitHub" wait_for "$OUT" "SETUP - Extras"
+rm "$T/gh-denied"; say github; check "the github command signs in" wait_for "$OUT" "Signed in to GitHub as octo"
+check "sets the Git identity" test "$(HOME="$T/home/.vm/home" git config --global user.email)" = "1+octo@users.noreply.github.com"
+check "keeps the GitHub token out of the console" lacks "$OUT" SECRETTOKEN
+touch "$T/apt-fails"; say "run vm install mariadb nope"
+check "explains a failed install" wait_for "$OUT" "E: no such package"
+rm "$T/apt-fails"; say "mariadb wrong"; check "rejects an unknown extra" wait_for "$OUT" "Unknown command 'mariadb'"
+say mariadb; wait_for "$OUT" "Setup is finished"
+wait_for "$OUT" "mariadb is running: mysql://root@127.0.0.1:3306"
+check "rejects unknown names" wait_for "$OUT" "Unknown name 'nope'"
+say status; check "status lists databases" wait_for "$OUT" "Databases: mariadb"
+check "status shows the GitHub user" wait_for "$OUT" "GitHub:    octo"
+say stop; finish
+check "stopping the VM stops the database cleanly" has "$T/mariadb-calls" stopped
+start eighth
+wait_for "$OUT" "mariadb is running"
+wait_for "$OUT" "T3 Code is ready"
+say "run vm stop mariadb"; wait_for "$OUT" "mariadb is stopped"
+check "a finished setup does not return" lacks "$OUT" "SETUP -"
+say setup; check "the setup command starts again" wait_for "$OUT" "SETUP - How do you want"
+say skip; check "skip moves on and passes the GitHub login" wait_for "$OUT" "SETUP - Extras"
+check "does not ask for GitHub again" lacks "$OUT" "SETUP - GitHub"
+say stop; finish
+start ninth
+wait_for "$OUT" "T3 Code is ready"; say "run vm list"
+check "a stopped database stays off" wait_for "$OUT" "mariadb    stopped"
+say stop; finish
+rm "$T/home/.vm/setup-done"
+start tenth T3_EMAIL=you@example.com
+check "an unfinished setup returns" wait_for "$OUT" "SETUP - Extras"
+check "access set in the panel is not asked again" lacks "$OUT" "SETUP - How"
+say "skip all"; check "skip all ends the setup" wait_for "$OUT" "Setup is finished"
+say stop; finish
+}
+
+part_access() {
+echo "# access chosen in the setup"
+KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISetupKey me@laptop"
+start eleventh
+wait_for "$OUT" "SETUP - How do you want"
+say help; check "help lists the vm commands" wait_for "$OUT" "vm install <name>"
+say "ssh direct connect"
+wait_for "$OUT" "SETUP - Direct access"
+say "vm.example.com"; check "rejects a bad address" wait_for "$OUT" "is not an address"
+say "https://vm.example.com/"
+check "direct access starts at once" wait_for "$OUT" "https://vm.example.com/pair#token=XYZ"
+check "T3 Code now listens on the port" has "$T/t3-calls" "serve --host 0.0.0.0"
+wait_for "$OUT" "paste your public key"
+say "not a key"; check "rejects a bad key" wait_for "$OUT" "is not one public key"
+say "$KEY"; wait_for "$OUT" "SSH needs a second one"
+say 25566; check "SSH starts at once" wait_for "$OUT" "ssh -p 25566 root@vm.example.com"
+check "the key from setup may log in" has "$T/home/.vm/home/.ssh/authorized_keys" AAAAC3NzaC1lZDI1NTE5AAAAISetupKey
+wait_for "$OUT" "SETUP - T3 Connect"
+say "skip all"; wait_for "$OUT" "Setup is finished"
+say stop; finish
+start twelfth DIRECT_ACCESS=0 SSH_KEY= SSH_PORT= PUBLIC_URL=
+check "both stay on after a restart" wait_for "$OUT" "ssh -p 25566 root@vm.example.com"
+check "direct access stays on" has "$T/t3-calls" "serve --host 0.0.0.0"
+wait_for "$OUT" "T3 Code is ready"
+run_dir; read -r SSH_PID < "$RUN_DIR/ssh-pid"
+say "ssh off"; wait_for "$OUT" "SSH is off."
+check "ssh off stops SSH" bash -c '! kill -0 "$0" 2>/dev/null' "$SSH_PID"
+say "direct off"; wait_for "$OUT" "Direct access is off."
+sleep 1; check "direct off closes the port" test "$(grep serve "$T/t3-calls" | tail -n 1 | cut -d' ' -f3)" = 127.0.0.1
+say stop; finish
+}
+
+"part_$1"
+exit "$((fails > 0))"
