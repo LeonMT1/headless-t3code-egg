@@ -108,17 +108,6 @@ check "T3 Code installs on kernels before 6.6" wait_for 180 "T3 Code is ready"
 UNPACK='cd "$(mktemp -d)" && mkdir -m 777 d && tar -cf a.tar d && rmdir d && tar -xf a.tar && [ "$(stat -c %a d)" = 777 ]'
 try "tar sets folder permissions there" 30 "$UNPACK"
 try "the permission helper is loaded" 30 'grep -q t3vm-chmod /proc/self/maps'
-echo "note  PRoot leaves the path of an unknown call: $(timeout 60 ssh -p 25565 "${SSH_OPTIONS[@]}" root@127.0.0.1 'gcc -xc - -o /tmp/path && /tmp/path' <<'C'
-#include <stdio.h>
-int main(void) {
-  const char *before = "/nope", *after = before;
-  long result = 452;
-  register long flags __asm__("r10") = 0x100;
-  __asm__ volatile("syscall" : "+a"(result), "+S"(after) : "D"(-100L), "d"(0755L), "r"(flags) : "rcx", "r11", "memory");
-  puts(before == after ? "unchanged" : "changed");
-}
-C
-)"
 check "SSH uses the main port without direct access" timeout 60 ssh -p 25565 "${SSH_OPTIONS[@]}" root@127.0.0.1 true
 for name in postgres redis mariadb; do installed "$name" 120 running; done
 try "databases keep their data" 60 'psql -h 127.0.0.1 -U postgres -tc "select 1 from kept" && [ "$(redis-cli get kept)" = yes ] && mariadb -h 127.0.0.1 -u root -e "use kept"'
