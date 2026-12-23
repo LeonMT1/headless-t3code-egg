@@ -91,6 +91,9 @@ try "languages install" 900 'vm install go rust bun java php && go version && ca
 if installed browser 600 installed; then
   try "the browser takes a screenshot" 120 'echo "<h1>hi</h1>" > /tmp/page.html && chromium --headless --screenshot=/tmp/page.png file:///tmp/page.html && file /tmp/page.png | grep -q PNG'
 fi
+# shellcheck disable=SC2016
+CLEANUP='unused="$(mktemp -d)"; used="$(mktemp -d)"; script="$(mktemp -p /tmp)"; echo "sleep 300; :" > "$script"; (cd "$used" && exec sleep 300) & (cd /tmp && exec bash "${script##*/}") & sleep 3; T3VM_CLEAN_BEFORE="$(date +%s)" vm clean && [ ! -e "$unused" ] && [ -e "$used" ] && [ -e "$script" ] && claude --version && chromium --version'
+try "cleanup removes leftovers and spares what is in use" 120 "$CLEANUP"
 echo github >&9
 check "GitHub sign-in shows a code" wait_for 30 "GitHub sign-in code: [A-Z0-9]{4}-[A-Z0-9]{4}"
 check "GitHub sign-in shows where to enter it" wait_for 30 "https://github.com/login/device"
@@ -100,10 +103,11 @@ curl -fsSL --retry 3 https://raw.githubusercontent.com/moby/profiles/main/seccom
   | jq '.syscalls |= (map(.names -= ["fchmodat2"]) + [{names: ["fchmodat2"], action: "SCMP_ACT_ERRNO", errnoRet: 38}])' > "$T/old-kernel.json"
 KERNEL=(--security-opt "seccomp=$T/old-kernel.json")
 sudo rm -rf -- "$T/server/.vm/home/.t3/runtime/versions"
+sudo rm -f -- "$T"/server/.vm/system/usr/local/lib/t3vm-*.so "$T/server/.vm/system/etc/ld.so.preload"
 DIRECT=0
 SECOND_PORT=
 start
-check "T3 Code installs on kernels before 6.6" wait_for 180 "T3 Code is ready"
+check "T3 Code installs in an older system on kernels before 6.6" wait_for 180 "T3 Code is ready"
 # shellcheck disable=SC2016
 UNPACK='cd "$(mktemp -d)" && mkdir -m 777 d && tar -cf a.tar d && rmdir d && tar -xf a.tar && [ "$(stat -c %a d)" = 777 ]'
 try "tar sets folder permissions there" 30 "$UNPACK"

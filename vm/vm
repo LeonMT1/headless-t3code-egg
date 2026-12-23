@@ -230,6 +230,19 @@ github() {
   say "Signed in to GitHub as $user. Git and gh can use this account."
 }
 
+clean() {
+  case "${1:-}" in
+    off) : > "$STATE/clean-off"; say "Automatic cleanup is off. 'vm clean' still works."; return ;;
+    on) rm -f -- "$STATE/clean-off"; say "Automatic cleanup is on."; return ;;
+    auto) [ ! -e "$STATE/clean-off" ] || return 0 ;;
+    ''|--dry-run) ;;
+    *) usage; return 2 ;;
+  esac
+  exec 9> "$RUN/lock-clean"
+  if ! flock -n 9; then say "A cleanup is already running."; return 1; fi
+  /usr/bin/python3 -I "$(dirname "$(readlink -f "$0")")/clean.py" "$@"
+}
+
 boot() {
   local name tools services
   mapfile -t tools < "$STATE/tools"
@@ -251,6 +264,9 @@ Installs databases, languages and a browser in this VM.
   vm start <database>     Start a database now and on every VM start
   vm stop <database>      Stop a database and keep it off. Its data is kept
   vm github               Sign in to GitHub with a one-time code
+  vm clean                Remove abandoned temporary files and old versions
+  vm clean --dry-run      Only show what that would remove
+  vm clean off|on         Turn the daily automatic cleanup off or on
 
 Databases: $SERVICES
 Tools:     $TOOLS
@@ -285,6 +301,7 @@ case "$action" in
     exit "$failed" ;;
   known) for name in "$@"; do known "$name" || exit 1; done ;;
   list|github) "$action" ;;
+  clean) clean "$@" ;;
   boot) boot "$@" ;;
   serve) serve "$1" ;;
   help|-h|--help) usage ;;

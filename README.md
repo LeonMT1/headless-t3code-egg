@@ -33,6 +33,18 @@ vm install postgres bun
 
 Available: `postgres`, `redis`, `mariadb`, `bun`, `go`, `rust`, `java`, `php`, `browser`. Databases start with the VM, need no password and are only reachable inside it.
 
+### Cleanup
+
+Agents leave a lot behind. Once a day the VM removes what nothing will use or create again:
+
+- Entries in `/tmp` unused for 3 days, and in `/var/tmp` for 30 days
+- Claude Code versions older than the current one
+- Downloaded `.deb` packages and interrupted npm downloads
+
+It keeps anything a running process uses, Git repositories, your projects, chats, databases, and caches such as npm, `node_modules` and browsers, which would only be downloaded again.
+
+`vm clean --dry-run` shows what would go, `vm clean` removes it now and `vm clean off` stops the daily run. The last list is in `/root/.t3vm/clean.log`.
+
 ### Limits
 
 - No Docker, `systemd` or ports below 1024.

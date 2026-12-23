@@ -45,7 +45,9 @@ RUN mkdir -p /system/root/projects \
  && tar --numeric-owner -C /system \
       --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='./tmp/*' \
       --exclude='./run/*' --exclude='./var/lib/apt/lists/*' --exclude='./var/cache/apt/*' \
-      -cf - . | zstd -q -T0 -12 -o /system.tar.zst
+      -cf - . | zstd -q -T0 -12 -o /system.tar.zst \
+ && cd /system && tar --numeric-owner -cf /helpers.tar usr/local/bin/sudo usr/local/bin/ps usr/local/bin/df \
+      usr/local/lib/t3vm-*.so etc/apt/apt.conf.d/99t3vm usr/lib/openssh/sftp-server
 
 FROM ubuntu:24.04
 ARG TARGETARCH
@@ -60,12 +62,13 @@ RUN set -eu; \
     curl -fsSL -o /usr/local/bin/proot "https://github.com/ysdragon/proot-static/releases/download/v${PROOT_VERSION}/proot-${arch}-static"; \
     echo "$sum  /usr/local/bin/proot" | sha256sum -c -; \
     chmod 755 /usr/local/bin/proot
-COPY --from=archive /system.tar.zst /opt/t3vm/system.tar.zst
-COPY --chmod=755 vm/start.sh vm/provision.sh vm/vm /opt/t3vm/
+COPY --from=archive /system.tar.zst /helpers.tar /opt/t3vm/
+COPY --chmod=755 vm/start.sh vm/provision.sh vm/vm vm/clean.py /opt/t3vm/
 COPY vm/agent-note.md /opt/t3vm/
 RUN userdel ubuntu && useradd -u 1000 -d /home/container -m container
 USER container
-ENV USER=container HOME=/home/container
+ARG BUILD=
+ENV USER=container HOME=/home/container T3VM_BUILD=$BUILD
 WORKDIR /home/container
 STOPSIGNAL SIGINT
 CMD ["/opt/t3vm/start.sh"]

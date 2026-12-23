@@ -12,6 +12,7 @@ T3_JOB=""
 SSH_JOB=""
 DISK_JOB=""
 DISK_NEXT=0
+CLEAN_NEXT="${T3VM_CLEAN_AFTER:-600}"
 SETUP=""
 SETUP_AGAIN=0
 ACCESS=()
@@ -99,6 +100,12 @@ update_disk() {
   DISK_JOB=$!
 }
 
+clean_daily() {
+  [ "$ready" = 1 ] && [ "$SECONDS" -ge "$CLEAN_NEXT" ] || return 0
+  CLEAN_NEXT=$((SECONDS + 86400))
+  in_vm nice -n 19 /opt/t3vm/vm clean auto </dev/null &
+}
+
 unpack_system() {
   [ -f "$SYSTEM/.t3vm-ready" ] && return 0
   say "Setting up the Linux system. This happens once and takes a minute or two..."
@@ -111,10 +118,18 @@ unpack_system() {
   touch "$VM/system.new/.t3vm-ready" && mv "$VM/system.new" "$SYSTEM"
 }
 
+update_helpers() {
+  local preload="$SYSTEM/etc/ld.so.preload" helper=/usr/local/lib/t3vm-chmod.so
+  tar -xf "$DIST/helpers.tar" -C "$SYSTEM" --no-same-owner || return 1
+  rm -f -- "$SYSTEM/etc/apt/apt.conf.d/docker-clean"
+  grep -qsxF "$helper" "$preload" || echo "$helper" >> "$preload"
+}
+
 prepare() {
   mkdir -p "$HOME_DIR/projects" "$VM/home/projects" || return 1
   chmod 700 "$VM"
   unpack_system || return 1
+  update_helpers || return 1
   if [ ! -e "$VM/home/.bashrc" ]; then
     cp "$SYSTEM/etc/skel/.bashrc" "$SYSTEM/etc/skel/.profile" "$VM/home/" 2>/dev/null
   fi
@@ -148,7 +163,7 @@ in_vm() {
       -b /dev -b /proc -b /sys "${limits[@]}" \
       -b /etc/resolv.conf -b /etc/hosts -b /etc/hostname \
       -b "$VM/tmp:/tmp" -b "$VM/home:/root" -b "$HOME_DIR/projects:/root/projects" \
-      -b "$DIST/provision.sh:/opt/t3vm/provision.sh" -b "$DIST/vm:/opt/t3vm/vm" -b "$DIST/agent-note.md:/opt/t3vm/agent-note.md" -b "$RUN:/run/t3vm" \
+      -b "$DIST/provision.sh:/opt/t3vm/provision.sh" -b "$DIST/vm:/opt/t3vm/vm" -b "$DIST/clean.py:/opt/t3vm/clean.py" -b "$DIST/agent-note.md:/opt/t3vm/agent-note.md" -b "$RUN:/run/t3vm" \
       "$@"
 }
 
@@ -415,7 +430,7 @@ setup_ask() {
       say "  connect   T3 Connect: works anywhere, no open port (recommended)"
       say "  ssh       SSH: needs your public key"
       say "  direct    Direct access: opens port $PORT, without encryption of its own"
-      say "Type one or more, separated by spaces, or 'skip'." ;;
+      say "Type one or more, separated by spaces or commas, or 'skip'." ;;
     email)
       say "SETUP - T3 Connect: type the email of your T3 account, or 'skip'." ;;
     ssh-key)
@@ -433,7 +448,7 @@ setup_ask() {
     github-wait) say "SETUP - Waiting for GitHub. Enter the code there, or type 'skip' to move on." ;;
     tools)
       say "SETUP - Extras: postgres redis mariadb bun go rust java php"
-      say "Type the names to install, separated by spaces, or 'skip'." ;;
+      say "Type the names to install, separated by spaces or commas, or 'skip'." ;;
   esac
 }
 
@@ -486,7 +501,7 @@ setup_answer() {
       setup_next
       return ;;
   esac
-  read -ra words <<<"$answer"
+  read -ra words <<<"${answer//,/ }"
   case "$SETUP" in
     access)
       for word in "${words[@]}"; do
@@ -596,6 +611,8 @@ show_help() {
   vm stop <name>     Stop a database and keep it off
 
 [vm] Machine
+  vm clean           Remove abandoned temporary files (also runs daily)
+  vm clean --dry-run Only show what that would remove
   status             Show health, usage, databases and connection
   logs               Show the last T3 Code log lines
   run <command>      Run any command, for example: run apt-get update
@@ -626,7 +643,7 @@ handle() {
     ssh) if [ "$rest" = off ]; then turn_off_ssh; else show_ssh & fi ;;
     direct) if [ "$rest" = off ]; then turn_off_direct; else say "Type 'setup' to turn on direct access, or 'direct off'."; fi ;;
     vm)
-      read -ra words <<<"$rest"
+      read -ra words <<<"${rest//,/ }"
       in_vm /opt/t3vm/vm "${words[@]}" </dev/null & ;;
     github) in_vm /opt/t3vm/vm github </dev/null & ;;
     status) show_status & ;;
@@ -643,6 +660,7 @@ handle() {
 trap stop_vm INT TERM
 detect_limits
 write_meminfo
+[ -z "${T3VM_BUILD:-}" ] || say "Image version: ${T3VM_BUILD::7}"
 say "This VM has $((MEM_KB / 1024)) MB of memory and $CPUS CPU core(s)."
 [ "$MEM_KB" -ge 2000000 ] || say "WARNING: agents need at least 2 GB of memory and may be killed below that."
 if [ "$PIDS" != unlimited ] && [ "$PIDS" -lt 1024 ]; then
@@ -693,6 +711,7 @@ while :; do
   fi
   [ "$LIMITED" = 0 ] || write_meminfo
   update_disk
+  clean_daily
   serve_requests
   setup_tick
   [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -lt 20000000 ] || : > "$LOG"

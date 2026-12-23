@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ $# = 0 ]; then
   pids=(); logs="$(mktemp -d)"; failed=0
-  for part in lifecycle failures ssh tools access; do "$0" "$part" > "$logs/$part" 2>&1 & pids+=($!); done
+  for part in lifecycle failures ssh tools access clean; do "$0" "$part" > "$logs/$part" 2>&1 & pids+=($!); done
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   cat "$logs"/*; rm -rf -- "${logs:?}"
   [ "$failed" = 0 ] && echo "All passed." || echo "Some tests failed."
@@ -22,7 +22,10 @@ wait_for() { local i; for ((i = 0; i < 100; i++)); do has "$1" "$2" && return 0;
 mkdir -p "$T/bin" "$T/dist" "$T/sys/etc/skel" "$T/cgroup"
 echo 'skel' | tee "$T/sys/etc/skel/.bashrc" > "$T/sys/etc/skel/.profile"
 tar -C "$T/sys" -cf "$T/dist/system.tar.zst" .
-cp "$ROOT/vm/provision.sh" "$ROOT/vm/vm" "$ROOT/vm/agent-note.md" "$T/dist/"
+mkdir -p "$T/helpers/usr/local/lib"
+echo new > "$T/helpers/usr/local/lib/t3vm-chmod.so"
+tar -C "$T/helpers" -cf "$T/dist/helpers.tar" usr
+cp "$ROOT/vm/provision.sh" "$ROOT/vm/vm" "$ROOT/vm/clean.py" "$ROOT/vm/agent-note.md" "$T/dist/"
 echo $((3 * 1024 * 1024 * 1024)) > "$T/cgroup/memory.max"
 echo $((1024 * 1024 * 1024)) > "$T/cgroup/memory.current"
 echo 'inactive_file 536870912' > "$T/cgroup/memory.stat"
@@ -138,9 +141,14 @@ kill -INT "$PID"; finish
 check "T3 Code got to shut down" test -e "$T/t3-stopped"
 
 echo "# restart"
+SYS="$T/home/.vm/system"
+rm "$SYS/usr/local/lib/t3vm-chmod.so" "$SYS/etc/ld.so.preload"; mkdir -p "$SYS/etc/apt/apt.conf.d"; touch "$SYS/etc/apt/apt.conf.d/docker-clean"
 start second T3_EMAIL=you@example.com T3_VERSION=1.2.3
 wait_for "$OUT" "the code is AB-12"
 check "does not file a second request" lacks "$T/t3-calls" "connect --for"
+check "updates its helpers in an older system" grep -qx new "$SYS/usr/local/lib/t3vm-chmod.so"
+check "loads the permission helper there" test "$(cat "$SYS/etc/ld.so.preload")" = /usr/local/lib/t3vm-chmod.so
+check "removes the package cleanup there" test ! -e "$SYS/etc/apt/apt.conf.d/docker-clean"
 check "installs an exact version" has "$OUT" "(1.2.3)"
 check "tells agents about the vm command, once" test "$(grep -c "vm help" "$T/home/.vm/home/.claude/CLAUDE.md")" = 1
 say stop; finish; check "the stop command works" test "$CODE" = 0
@@ -257,7 +265,7 @@ check "keeps the GitHub token out of the console" lacks "$OUT" SECRETTOKEN
 touch "$T/apt-fails"; say "run vm install mariadb nope"
 check "explains a failed install" wait_for "$OUT" "E: no such package"
 rm "$T/apt-fails"; say "mariadb wrong"; check "rejects an unknown extra" wait_for "$OUT" "Unknown command 'mariadb'"
-touch "$T/apt-locked"; say mariadb; wait_for "$OUT" "Setup is finished"
+touch "$T/apt-locked"; say "mariadb, mariadb"; wait_for "$OUT" "Setup is finished"
 check "an install waits for another one to finish" wait_for "$OUT" "mariadb is running: mysql://root@127.0.0.1:3306"
 check "rejects unknown names" wait_for "$OUT" "Unknown name 'nope'"
 say status; check "status lists databases" wait_for "$OUT" "Databases: mariadb"
@@ -291,7 +299,7 @@ KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISetupKey me@laptop"
 start eleventh
 wait_for "$OUT" "SETUP - How do you want"
 say help; check "help lists the vm commands" wait_for "$OUT" "vm install <name>"
-say "ssh direct connect"
+say "ssh, direct,connect"
 wait_for "$OUT" "SETUP - Direct access"
 say "vm.example.com"; check "rejects a bad address" wait_for "$OUT" "is not an address"
 say "https://vm.example.com/"
@@ -314,6 +322,52 @@ say "ssh off"; wait_for "$OUT" "SSH is off."
 check "ssh off stops SSH" bash -c '! kill -0 "$0" 2>/dev/null' "$SSH_PID"
 say "direct off"; wait_for "$OUT" "Direct access is off."
 sleep 1; check "direct off closes the port" test "$(grep serve "$T/t3-calls" | tail -n 1 | cut -d' ' -f3)" = 127.0.0.1
+say stop; finish
+}
+
+part_clean() {
+echo "# cleanup"
+R="$T/root"; H="$T/home/.vm/home"; V="$H/.local/share/claude/versions"; A="$R/var/cache/apt/archives"
+S="$R/tmp/claude-0/project"
+DEAD="dead-$$-$RANDOM" # a unique name, because any process that mentions it would protect it
+mkdir -p "$R"/tmp/{"$DEAD",repo/.git,open,cwd,arg,mixed/deep,socket} "$S"/{old,new} "$R/var/tmp/$DEAD" "$A/partial" "$V" \
+  "$H/.local/bin" "$H/.npm/_cacache/"{tmp/half,content-v2} "$H/projects/app/node_modules" "$T/run"
+touch "$R/tmp/$DEAD/file" "$R/tmp/claude-skill-1.zip" "$R/tmp/with space" "$R/tmp/server.pid" "$R/tmp/open/file" "$R/tmp/relative.sh" "$A/a.deb" "$A/partial/b.deb" "$S/old/file" "$H/projects/keep"
+ln -s "$H/projects" "$R/tmp/link"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$R/tmp/socket/s"
+for version in 1.0 2.0 3.0; do echo "$version" > "$V/$version"; done
+touch -d '3 days ago' "$V/1.0"; touch -d '2 days ago' "$V/2.0"; ln -s "$V/2.0" "$H/.local/bin/claude"
+sleep 1.1; BEFORE="$(date +%s.%N)"; sleep 0.1
+touch -d '1 year ago' "$R/tmp/mixed/deep/unpacked" "$A/downloading.deb"; touch "$S/new/file"
+sleep 60 3< "$R/tmp/open/file" & (cd "$R/tmp/cwd" && exec sleep 60) & (exec -a "x --dir=$R/tmp/arg" sleep 60) &
+(cd "$R/tmp" && exec bash -c 'sleep 60; :' relative.sh) &
+sleep 0.3
+clean() { HOME="$H" T3VM_RUN="$T/run" T3VM_ROOT="$R" T3VM_CLEAN_BEFORE="$BEFORE" "$ROOT/vm/vm" clean "$@" > "$T/clean.out" 2>&1; }
+gone() { local path; for path in "$@"; do [ ! -e "$path" ] || { echo "still there: $path"; return 1; }; done; }
+kept() { local path; for path in "$@"; do [ -e "$path" ] || { echo "missing: $path"; return 1; }; done; }
+
+clean --dry-run
+check "a dry run lists leftovers" has "$T/clean.out" "$R/tmp/$DEAD"
+check "a dry run removes nothing" kept "$R/tmp/$DEAD/file" "$A/a.deb" "$V/1.0"
+clean off; clean auto
+check "clean off stops the automatic cleanup" kept "$R/tmp/$DEAD/file"
+clean on; clean auto
+check "removes abandoned temporary files" gone "$R/tmp/$DEAD" "$R/tmp/with space" "$R/tmp/claude-skill-1.zip" "$R/var/tmp/$DEAD" "$S/old"
+check "removes links, not what they lead to" kept "$H/projects/keep"
+check "removes downloaded packages and broken downloads" gone "$A/a.deb" "$A/partial/b.deb" "$H/.npm/_cacache/tmp/half"
+check "removes only Claude Code versions older than the current one" gone "$V/1.0"
+check "keeps the current and newer versions" kept "$V/2.0" "$V/3.0"
+check "keeps files that processes use" kept "$R/tmp/open" "$R/tmp/cwd" "$R/tmp/arg" "$R/tmp/relative.sh"
+check "keeps new files with an old date" kept "$R/tmp/mixed/deep/unpacked" "$A/downloading.deb" "$S/new/file"
+check "keeps repositories, sockets and PID files" kept "$R/tmp/repo/.git" "$R/tmp/socket/s" "$R/tmp/server.pid"
+check "keeps caches and projects" kept "$H/.npm/_cacache/content-v2" "$H/projects/app/node_modules"
+clean; check "a second run finds nothing" has "$T/clean.out" "Nothing to clean up"
+
+mkdir -p "$R/tmp/later"; BEFORE="$(($(date +%s) + 60))"
+sed -i "2i export T3VM_ROOT='$R' T3VM_CLEAN_BEFORE='$BEFORE'" "$T/dist/vm"
+start thirteenth T3VM_CLEAN_AFTER=0
+check "the VM cleans up by itself" wait_for "$OUT" "leftover(s)"
+check "that removes leftovers" gone "$R/tmp/later"
 say stop; finish
 }
 
