@@ -614,6 +614,7 @@ show_help() {
   vm clean           Remove abandoned temporary files (also runs daily)
   vm clean --dry-run Only show what that would remove
   status             Show health, usage, databases and connection
+  stats [days]       Show T3 Code activity, token use and cost, for example: stats 7
   logs               Show the last T3 Code log lines
   run <command>      Run any command, for example: run apt-get update
   stop               Stop the server
@@ -647,6 +648,9 @@ handle() {
       in_vm /opt/t3vm/vm "${words[@]}" </dev/null & ;;
     github) in_vm /opt/t3vm/vm github </dev/null & ;;
     status) show_status & ;;
+    stats)
+      read -ra words <<<"$rest"
+      in_vm /opt/t3vm/vm stats "${words[@]}" </dev/null & ;;
     logs) tail -n 40 "$LOG" ;;
     run) if [ -n "$rest" ]; then in_vm /bin/bash -c "$rest" </dev/null & else say "Usage: run <command>"; fi ;;
     stop) stop_vm ;;

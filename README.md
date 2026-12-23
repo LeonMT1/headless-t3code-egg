@@ -45,6 +45,12 @@ It keeps anything a running process uses, Git repositories, your projects, chats
 
 `vm clean --dry-run` shows what would go, `vm clean` removes it now and `vm clean off` stops the daily run. The last list is in `/root/.t3vm/clean.log`.
 
+### Stats
+
+`stats` in the console, or `vm stats` in the VM, shows activity, token use and cost from the T3 Code database: totals, per model, per project and per day. `stats 7` covers the last 7 days including today, `stats 1` only today.
+
+Costs are estimates at API prices, not what a subscription bills. They use T3 Code's price list, including custom prices and model aliases from its settings. If that list is missing or older than a day, `stats` downloads it from [LiteLLM](https://github.com/BerriAI/litellm), where T3 Code gets it too.
+
 ### Limits
 
 - No Docker, `systemd` or ports below 1024.

@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ $# = 0 ]; then
   pids=(); logs="$(mktemp -d)"; failed=0
-  for part in lifecycle failures ssh tools access clean; do "$0" "$part" > "$logs/$part" 2>&1 & pids+=($!); done
+  for part in lifecycle failures ssh tools access clean stats; do "$0" "$part" > "$logs/$part" 2>&1 & pids+=($!); done
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   cat "$logs"/*; rm -rf -- "${logs:?}"
   [ "$failed" = 0 ] && echo "All passed." || echo "Some tests failed."
@@ -213,6 +213,97 @@ check "rejects the main port" wait_for "$OUT" "SSH is off: T3 Code uses port 255
 say stop; finish
 }
 
+part_stats() {
+echo "# stats"
+local db="$T/t3/userdata/statev2.sqlite" out="$T/stats.out"
+stats() { PATH="$T/bin:$PATH" T3CODE_HOME="$T/t3" HOME="$T/stats-home" TZ=UTC "$ROOT/vm/vm" stats "$@" > "$out" 2>&1; }
+row() { tr -s ' ' < "$out" | grep -qxF -- " $1"; }
+refused() { ! stats "$@"; }
+mkdir -p "$T/t3/userdata" "$T/stats-home"
+refused; check "explains a missing database" has "$out" "no data yet"
+sqlite3 "$db" <<'Q'
+.output /dev/null
+pragma journal_mode = wal;
+.output
+create table projection_projects (project_id, title);
+create table orchestration_v2_projection_threads (thread_id, project_id);
+create table orchestration_v2_projection_runs (thread_id, status, requested_at);
+create table orchestration_v2_projection_messages (role, created_at, payload_json);
+create table orchestration_v2_projection_turn_items (type, updated_at);
+create table orchestration_v2_projection_provider_turns (thread_id, started_at, completed_at, payload_json);
+insert into projection_projects values ('p1', 'shop' || char(9) || char(27) || 'app'), ('p2', 'blog');
+insert into orchestration_v2_projection_threads values ('t1', 'p1'), ('t2', 'p2');
+create temp table at as select strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'start of day') as today, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'start of day', '-7 days') as old;
+insert into orchestration_v2_projection_runs select 't1', 'completed', today from at union all select 't1', 'running', today from at union all select 't2', 'failed', old from at;
+insert into orchestration_v2_projection_messages select 'user', today, '{"createdBy":"user"}' from at union all select 'user', today, '{"createdBy":"agent"}' from at;
+insert into orchestration_v2_projection_turn_items select 'command_execution', today from at union all select 'file_change', today from at;
+insert into orchestration_v2_projection_provider_turns
+  select 't1', today, strftime('%Y-%m-%dT%H:%M:%fZ', today, '+90.5 seconds'), '{"model":"model-a","tokenUsage":{"inputTokens":999,"promptCacheTtlMs":3600000},"turnTokenUsage":{"inputTokens":1000000,"cachedInputTokens":900000,"cacheCreationTokens":60000,"outputTokens":5000,"reasoningTokens":2000,"otherUsage":{"inputTokens":3000,"outputTokens":1000}}}' from at
+  union all select 't1', today, null, '{"model":"model-a","tokenUsage":{"inputTokens":999}}' from at
+  union all select 't2', old, old, '{"turnTokenUsage":{"models":["model-b"],"inputTokens":2000000,"outputTokens":1000}}' from at;
+Q
+cat > "$T/bin/curl" <<S
+#!/bin/bash
+echo "\$*" >> "$T/price-calls"
+[ -e "$T/prices" ] || exit 6
+while [ "\$1" != -o ]; do shift; done; cp "$T/prices" "\$2"
+S
+chmod +x "$T/bin/curl"
+check "reads the database" stats
+check "works without prices" row "No price for 3.0M tokens"
+check "shows no cost then" row "1 2.0M 0 1.0K - model-b"
+echo '<html>' > "$T/prices"
+check "survives a broken price list" stats
+check "does not keep it" test ! -e "$T/stats-home/.t3vm/prices.json"
+cat > "$T/prices" <<'Q'
+{"sample_spec": {"input_cost_per_token": "text"},
+ "model-a": {"input_cost_per_token": 0.00001, "output_cost_per_token": 0.0001, "cache_read_input_token_cost": 0.000001, "cache_creation_input_token_cost": 0.00002, "cache_creation_input_token_cost_above_1hr": 0.00005},
+ "reseller/model-b": {"input_cost_per_token": 1, "output_cost_per_token": 1},
+ "openai/model-b": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.001}}
+Q
+check "gets prices" stats
+check "prices each kind of token" row "1 1.0M 900.0K 5.0K \$4.80 model-a"
+check "uses the price for long cache writes" row "Cache write \$3.00"
+check "shows what the cache saved" row "Cache read \$0.90 (\$8.10 saved by the cache)"
+check "prefers the maker's price" row "1 2.0M 0 1.0K \$3.00 model-b"
+check "adds up the cost" row "Total \$7.80"
+check "says that subagents have no price" row "No price for 4.0K tokens"
+: > "$T/price-calls"; stats
+check "keeps prices for a day" test ! -s "$T/price-calls"
+echo '{"usagePriceOverrides": {"model-a": {"inputCostPerMillionTokens": 1, "outputCostPerMillionTokens": 200}}, "usageModelAliases": {"model-b": "model-a"}}' > "$T/t3/userdata/settings.json"
+stats; check "uses custom prices from T3 Code" row "1 1.0M 900.0K 5.0K \$2.00 model-a"
+check "uses model aliases from T3 Code" row "1 2.0M 0 1.0K \$2.20 model-b"
+rm "$T/t3/userdata/settings.json" "$T/stats-home/.t3vm/prices.json" "$T/prices"
+echo '{"fetchedAtMs": 1, "document": {"model-b": {"input_cost_per_token": 0.000002, "output_cost_per_token": 0}}}' > "$T/t3/userdata/usage-model-rates.json"
+stats; check "uses the price list T3 Code saved" row "1 2.0M 0 1.0K \$4.00 model-b"
+touch -d '3 days ago' "$T/t3/userdata/usage-model-rates.json"
+stats; check "uses an old list when offline" row "1 2.0M 0 1.0K \$4.00 model-b"
+check "adds up all tokens once" row "Total 3.0M"
+check "splits input by cache" row "New input 2.0M"
+check "lists models" has "$out" model-b
+check "counts failed runs" row "Runs 3 (1 completed, 1 failed)"
+check "limits the days" stats 7
+check "leaves out older turns" lacks "$out" model-b
+check "adds subagents to the total" row "Total 1.0M"
+check "shows new input without the cached part" row "New input 40.0K"
+check "shows the cache share" row "Cache read 900.0K (90% of input)"
+check "shows subagent tokens" row "Subagents etc. 4.0K"
+check "says what is not counted" row "Not counted 1 running or unreported turn"
+check "counts only the user's messages" row "Your messages 1"
+check "adds up agent time" row "Agent time 1m 30s"
+check "cleans project names" row "1 1.0M 900.0K 5.0K - shop app"
+check "includes the eighth day" stats 08
+check "finds the older turn there" has "$out" model-b
+check "rejects a wrong number of days" refused "1;x"
+check "rejects zero days" refused 0
+sqlite3 "$db" 'delete from orchestration_v2_projection_provider_turns; delete from orchestration_v2_projection_runs'
+check "works without any turns" stats
+check "shows zero tokens then" row "Total 0"
+sqlite3 "$db" 'drop table orchestration_v2_projection_runs'
+check "fails when T3 Code changed its database" refused
+check "says why" has "$out" "no such table"
+}
+
 part_tools() {
 echo "# databases, tools and GitHub"
 cat > "$T/bin/apt-get" <<S
@@ -282,7 +373,8 @@ say skip; check "skip moves on and passes the GitHub login" wait_for "$OUT" "SET
 check "does not ask for GitHub again" lacks "$OUT" "SETUP - GitHub"
 say stop; finish
 start ninth
-wait_for "$OUT" "T3 Code is ready"; say "run vm list"
+wait_for "$OUT" "T3 Code is ready"; say "run vm list"; say "stats 0"
+check "the stats command reaches the VM" wait_for "$OUT" "Usage: vm stats"
 check "a stopped database stays off" wait_for "$OUT" "mariadb    stopped"
 say stop; finish
 rm "$T/home/.vm/setup-done"

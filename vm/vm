@@ -243,6 +243,176 @@ clean() {
   /usr/bin/python3 -I "$(dirname "$(readlink -f "$0")")/clean.py" "$@"
 }
 
+# T3 Code's own price list if it is recent, else the same list from its source.
+price_file() {
+  local t3="$1/usage-model-rates.json" own="$STATE/prices.json"
+  if [ -n "$(find "$t3" "$own" -mmin -1440 -size +0 2>/dev/null)" ]; then
+    :
+  elif curl -fsSL --compressed --max-time 20 -o "$own.$$" https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json 2>/dev/null \
+    && jq -e 'length > 0' "$own.$$" >/dev/null 2>&1; then
+    mv -f -- "$own.$$" "$own"
+  fi
+  rm -f -- "$own.$$"
+  if [ "$t3" -nt "$own" ]; then echo "$t3"; else echo "$own"; fi
+}
+
+# Models are matched to prices the way T3 Code does it: exact name, else the same model from its maker.
+prices_sql() {
+  cat <<Q
+create temp table config as select case when json_valid(j) then j end as j from (select cast(readfile('${1//\'/\'\'}/settings.json') as text) as j);
+create temp table list as select lower(trim(key)) as name, '' as bare,
+    json_extract(value, '\$.input_cost_per_token') as input, json_extract(value, '\$.output_cost_per_token') as output,
+    json_extract(value, '\$.cache_read_input_token_cost') as cached, json_extract(value, '\$.cache_creation_input_token_cost') as written,
+    json_extract(value, '\$.cache_creation_input_token_cost_above_1hr') as written_1h
+  from (select case when json_valid(j) then coalesce(json_extract(j, '\$.document'), j) end as doc from (select cast(readfile('${2//\'/\'\'}') as text) as j)), json_each(doc)
+  where type = 'object' and typeof(json_extract(value, '\$.input_cost_per_token')) in ('integer', 'real')
+    and typeof(json_extract(value, '\$.output_cost_per_token')) in ('integer', 'real');
+update list set bare = substr(name, length(rtrim(name, replace(name, '/', ''))) + 1);
+update list set bare = substr(bare, 11) where bare like 'anthropic.%';
+update list set cached = coalesce(cached, input), written = coalesce(written, input);
+update list set written_1h = coalesce(written_1h, written);
+create temp table names as select model, trim(name) as target, lower(trim(case when instr(name, '[') then substr(name, 1, instr(name, '[') - 1) else name end)) as name
+  from (select model, coalesce((select value from config, json_each(j, '\$.usageModelAliases') where key = model), model) as name from (select distinct model from turns));
+create temp table matches as select model, input, output, cached, written, written_1h, case when l.name = n.name then 1
+    when l.name glob 'anthropic/*' or l.name glob 'deepseek/*' or l.name glob 'gemini/*' or l.name glob 'meta/*' or l.name glob 'mistral/*'
+      or l.name glob 'openai/*' or l.name glob 'xai/*' then 2 else 3 end as rank
+  from names n join list l on l.name = n.name or l.bare = n.name;
+create temp table prices as
+  select model, json_extract(value, '\$.inputCostPerMillionTokens') / 1e6 as input, json_extract(value, '\$.outputCostPerMillionTokens') / 1e6 as output,
+    coalesce(json_extract(value, '\$.cacheReadCostPerMillionTokens'), json_extract(value, '\$.inputCostPerMillionTokens')) / 1e6 as cached,
+    coalesce(json_extract(value, '\$.cacheWriteCostPerMillionTokens'), json_extract(value, '\$.inputCostPerMillionTokens')) / 1e6 as written,
+    coalesce(json_extract(value, '\$.cacheWriteCostPerMillionTokens'), json_extract(value, '\$.inputCostPerMillionTokens')) / 1e6 as written_1h
+  from config, json_each(j, '\$.usagePriceOverrides') join names on target = trim(key);
+insert into prices select distinct model, input, output, cached, written, written_1h from matches m
+  where rank = (select min(rank) from matches where model = m.model) and model not in (select model from prices);
+delete from prices where model in (select model from prices group by model having count(*) > 1);
+create temp table costs as select t.*, max(t.input - t.cached - t.written, 0) * p.input as input_usd, t.cached * p.cached as cached_usd,
+    t.written * iif(t.ttl >= 3600000, p.written_1h, p.written) as written_usd, t.output * p.output as output_usd,
+    t.cached * (p.input - p.cached) as saved_usd, p.model is not null as priced
+  from turns t left join prices p using (model) where reported;
+Q
+}
+
+# Each row is "kind<TAB>values", free text last. T3's inputTokens already include the cached ones.
+stats_sql() {
+  cat <<Q
+.timeout 5000
+.bail on
+.mode tabs
+create temp view span as select case when $1 > 0 then strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'localtime', 'start of day', '-$1 days', '+1 day', 'utc') else '' end as since;
+create temp table turns as
+  select p.thread_id, p.started_at, p.completed_at, u.value is not null as reported,
+    coalesce(json_extract(p.payload_json, '\$.model'), json_extract(u.value, '\$.models[0]'), 'unknown') as model,
+    json_extract(p.payload_json, '\$.tokenUsage.promptCacheTtlMs') as ttl,
+    coalesce(json_extract(u.value, '\$.inputTokens'), 0) as input,
+    coalesce(json_extract(u.value, '\$.cachedInputTokens'), 0) as cached,
+    coalesce(json_extract(u.value, '\$.cacheCreationTokens'), 0) as written,
+    coalesce(json_extract(u.value, '\$.outputTokens'), 0) as output,
+    coalesce(json_extract(u.value, '\$.reasoningTokens'), 0) as reasoning,
+    coalesce(json_extract(u.value, '\$.otherUsage.inputTokens'), 0) + coalesce(json_extract(u.value, '\$.otherUsage.outputTokens'), 0) as other
+  from orchestration_v2_projection_provider_turns p
+  left join json_each(p.payload_json) u on u.key = 'turnTokenUsage' and json_extract(u.value, '\$.inputTokens') is not null
+  where p.started_at >= (select since from span);
+$(prices_sql "$2" "$3")
+select 'activity', count(distinct r.thread_id), count(distinct t.project_id), count(*),
+    coalesce(sum(r.status = 'completed'), 0), coalesce(sum(r.status = 'failed'), 0)
+  from orchestration_v2_projection_runs r left join orchestration_v2_projection_threads t using (thread_id)
+  where r.requested_at >= (select since from span);
+select 'messages', count(*) from orchestration_v2_projection_messages
+  where role = 'user' and json_extract(payload_json, '\$.createdBy') = 'user' and created_at >= (select since from span);
+select 'work', coalesce(sum(type = 'command_execution'), 0), coalesce(sum(type = 'file_change'), 0)
+  from orchestration_v2_projection_turn_items where updated_at >= (select since from span);
+select 'time', coalesce(sum((julianday(completed_at) - julianday(started_at)) * 86400), 0) from turns;
+select 'tokens', count(*), coalesce(sum(reported), 0), coalesce(sum(input), 0), coalesce(sum(cached), 0), coalesce(sum(written), 0),
+    coalesce(sum(output), 0), coalesce(sum(reasoning), 0), coalesce(sum(other), 0) from turns;
+select 'cost', coalesce(sum(input_usd + cached_usd + written_usd + output_usd), 0), coalesce(sum(input_usd), 0), coalesce(sum(written_usd), 0), coalesce(sum(cached_usd), 0),
+    coalesce(sum(output_usd), 0), coalesce(sum(saved_usd), 0), coalesce(sum(priced), 0), coalesce(sum(other + iif(priced, 0, input + output)), 0) from costs;
+select 'model', count(*), sum(input), sum(cached), sum(output), sum(input_usd + cached_usd + written_usd + output_usd), model from costs group by model order by sum(input + output) desc;
+select 'project', count(*), sum(u.input), sum(u.cached), sum(u.output),
+    sum(input_usd + cached_usd + written_usd + output_usd), replace(replace(coalesce(p.title, 'unknown'), char(10), ' '), char(9), ' ')
+  from costs u left join orchestration_v2_projection_threads t using (thread_id) left join projection_projects p using (project_id)
+  group by t.project_id order by sum(u.input + u.output) desc limit 10;
+select 'day', * from (select date(started_at, 'localtime') as day, sum(input + output + other), sum(input_usd + cached_usd + written_usd + output_usd) from costs
+  group by day order by day desc limit 14) order by day;
+Q
+}
+
+stats() {
+  local days="${1:-0}" db="${T3CODE_HOME:-$HOME/.t3}/userdata/statev2.sqlite" rows prices
+  if [ $# -gt 1 ] || [[ ! "$days" =~ ^[0-9]{1,4}$ ]] || { [ $# = 1 ] && [ "$((10#$days))" = 0 ]; }; then
+    say "Usage: vm stats [days], for example: vm stats 7"
+    return 2
+  fi
+  days="$((10#$days))"
+  if [ ! -s "$db" ]; then say "T3 Code has no data yet."; return 1; fi
+  prices="$(price_file "${db%/*}")"
+  if ! rows="$(stats_sql "$days" "${db%/*}" "$prices" | sqlite3 -readonly -init /dev/null "$db" 2>&1)"; then
+    say "Could not read the T3 Code database. An update may have changed it:"
+    tail -n 3 <<<"$rows"
+    return 1
+  fi
+  awk -F '\t' -v days="$days" '
+    function short(n) {
+      if (n >= 999950000) return sprintf("%.1fB", n / 1e9)
+      if (n >= 999950) return sprintf("%.1fM", n / 1e6)
+      if (n >= 1000) return sprintf("%.1fK", n / 1e3)
+      return sprintf("%.0f", n)
+    }
+    function usd(n) { return n == "" ? "-" : n > 0 && n < 0.01 ? "<$0.01" : sprintf("$%.2f", n) }
+    function span(s) {
+      if (s >= 3600) return sprintf("%dh %dm", s / 3600, (s % 3600) / 60)
+      if (s >= 60) return sprintf("%dm %ds", s / 60, s % 60)
+      return sprintf("%ds", s)
+    }
+    function line(name, value) { printf "  %-14s %s\n", name, value }
+    function table(title) {
+      if (seen[title]++) return
+      printf "\n%-9s %7s %9s %9s %9s %9s\n", title, "Turns", "Input", "Cached", "Output", "Cost"
+    }
+    BEGIN { print "[vm] T3 Code stats, " (days == 0 ? "all time" : days == 1 ? "today" : "last " days " days") }
+    $1 == "activity" {
+      print "\nActivity"
+      line("Threads", $2 " in " $3 " project" ($3 == 1 ? "" : "s"))
+      line("Runs", $4 " (" $5 " completed, " $6 " failed)")
+    }
+    $1 == "messages" { line("Your messages", $2) }
+    $1 == "work" { line("Commands run", $2); line("File edits", $3) }
+    $1 == "time" { line("Agent time", span($2)) }
+    $1 == "tokens" {
+      print "\nTokens"
+      line("Total", short($4 + $7 + $9))
+      line("New input", short($4 - $5 - $6 > 0 ? $4 - $5 - $6 : 0))
+      line("Cache write", short($6))
+      line("Cache read", short($5) ($4 > 0 ? sprintf(" (%.0f%% of input)", 100 * $5 / $4) : ""))
+      line("Output", short($7) ($8 > 0 ? " (" short($8) " reasoning)" : ""))
+      if ($9 > 0) line("Subagents etc.", short($9))
+      if ($2 > $3) line("Not counted", $2 - $3 " running or unreported turn" ($2 - $3 == 1 ? "" : "s"))
+    }
+    $1 == "cost" && $8 > 0 {
+      print "\nCost at API prices"
+      line("Total", usd($2))
+      line("New input", usd($3))
+      line("Cache write", usd($4))
+      line("Cache read", usd($5) " (" usd($7) " saved by the cache)")
+      line("Output", usd($6))
+    }
+    $1 == "cost" && $9 > 0 { if ($8 == 0) print "\nCost at API prices"; line("No price for", short($9) " tokens") }
+    $1 == "model" || $1 == "project" {
+      gsub(/[[:cntrl:]]/, "", $7)
+      table($1 == "model" ? "Models" : "Projects")
+      printf "  %-7s %7d %9s %9s %9s %9s  %s\n", "", $2, short($3), short($4), short($5), usd($6), $7
+    }
+    $1 == "day" { day[++n] = $2; used[n] = $3; cost[n] = $4; if ($3 > max) max = $3 }
+    END {
+      if (n) print "\nPer day"
+      for (i = 1; i <= n; i++) {
+        bar = ""
+        for (j = 0; max > 0 && j < 30 * used[i] / max; j++) bar = bar "#"
+        printf "  %s %8s %9s %s\n", day[i], short(used[i]), usd(cost[i]), bar
+      }
+    }' <<<"$rows"
+}
+
 boot() {
   local name tools services
   mapfile -t tools < "$STATE/tools"
@@ -257,7 +427,7 @@ boot() {
 
 usage() {
   cat <<U
-Installs databases, languages and a browser in this VM.
+Installs databases, languages and a browser in this VM, and shows T3 Code stats.
 
   vm list                 Show what is available, installed and running
   vm install <name>...    Install, and start it if it is a database
@@ -267,6 +437,7 @@ Installs databases, languages and a browser in this VM.
   vm clean                Remove abandoned temporary files and old versions
   vm clean --dry-run      Only show what that would remove
   vm clean off|on         Turn the daily automatic cleanup off or on
+  vm stats [days]         Show T3 Code activity, token use and cost, for example: vm stats 7
 
 Databases: $SERVICES
 Tools:     $TOOLS
@@ -302,6 +473,7 @@ case "$action" in
   known) for name in "$@"; do known "$name" || exit 1; done ;;
   list|github) "$action" ;;
   clean) clean "$@" ;;
+  stats) stats "$@" ;;
   boot) boot "$@" ;;
   serve) serve "$1" ;;
   help|-h|--help) usage ;;
