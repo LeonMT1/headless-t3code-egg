@@ -128,6 +128,8 @@ check "counts a part of a core as one" has "$OUT" "2 CPU core(s)"
 check "warns about a low process limit" has "$OUT" "only 512 processes"
 check "listens on loopback only by default" has "$T/t3-calls" "serve --host 127.0.0.1 --port 3773"
 check "keeps panel variables out of the VM" lacks "$T/t3-env" SECRET_PANEL_VAR
+check "sets no Android SDK path without an SDK" lacks "$T/t3-env" ANDROID_HOME
+check "keeps the vm command's mount point" test -e "$T/home/.vm/system/opt/t3vm/vm"
 check "skips agents that are off" lacks "$OUT" "Installing codex"
 check "SSH stays off without a key" test ! -e "$T/dropbear-calls"
 check "removes old T3 Code versions" test ! -e "$T/home/.vm/home/.t3/runtime/versions/1.0.0"
@@ -143,12 +145,14 @@ check "T3 Code got to shut down" test -e "$T/t3-stopped"
 echo "# restart"
 SYS="$T/home/.vm/system"
 rm "$SYS/usr/local/lib/t3vm-chmod.so" "$SYS/etc/ld.so.preload"; mkdir -p "$SYS/etc/apt/apt.conf.d"; touch "$SYS/etc/apt/apt.conf.d/docker-clean"
+mkdir "$T/home/.vm/home/android-sdk"
 start second T3_EMAIL=you@example.com T3_VERSION=1.2.3
 wait_for "$OUT" "the code is AB-12"
 check "does not file a second request" lacks "$T/t3-calls" "connect --for"
 check "updates its helpers in an older system" grep -qx new "$SYS/usr/local/lib/t3vm-chmod.so"
 check "loads the permission helper there" test "$(cat "$SYS/etc/ld.so.preload")" = /usr/local/lib/t3vm-chmod.so
 check "removes the package cleanup there" test ! -e "$SYS/etc/apt/apt.conf.d/docker-clean"
+check "tells agents where the Android SDK is" has "$T/t3-env" ANDROID_HOME=/root/android-sdk
 check "installs an exact version" has "$OUT" "(1.2.3)"
 check "tells agents about the vm command, once" test "$(grep -c "vm help" "$T/home/.vm/home/.claude/CLAUDE.md")" = 1
 say stop; finish; check "the stop command works" test "$CODE" = 0
