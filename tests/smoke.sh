@@ -79,6 +79,7 @@ check "T3 Code's SSH mode would reuse the server" ssh_vm "bash -lc '$OWNER_CHECK
 # shellcheck disable=SC2016
 FULL_ACCESS='HOME=$(mktemp -d) claude --dangerously-skip-permissions -p hi </dev/null 2>&1 | grep -q "Not logged in" && echo full-access-works'
 check "Claude Code allows full access as root" ssh_vm "bash -lc '$FULL_ACCESS'"
+check "the vm command outlives other processes" ssh_vm 'vm help >/dev/null'
 check "SFTP works" bash -c 'echo "ls projects" | timeout 60 sftp -P 25566 "$@" root@127.0.0.1 >/dev/null' _ "${SSH_OPTIONS[@]}"
 check "SSH refuses logins without a key" password_refused
 try "apt installs packages" 240 'until sudo apt-get update -qq; do sleep 3; done; sudo apt-get install -y -qq cowsay >/dev/null && dpkg -s cowsay | grep Status'

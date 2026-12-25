@@ -125,11 +125,16 @@ update_helpers() {
   grep -qsxF "$helper" "$preload" || echo "$helper" >> "$preload"
 }
 
+keep_mount_points() {
+  mkdir -p "$SYSTEM/opt/t3vm" "$SYSTEM/run/t3vm" && touch "$SYSTEM"/opt/t3vm/{provision.sh,vm,clean.py,agent-note.md}
+}
+
 prepare() {
   mkdir -p "$HOME_DIR/projects" "$VM/home/projects" || return 1
   chmod 700 "$VM"
   unpack_system || return 1
   update_helpers || return 1
+  keep_mount_points || return 1
   if [ ! -e "$VM/home/.bashrc" ]; then
     cp "$SYSTEM/etc/skel/.bashrc" "$SYSTEM/etc/skel/.profile" "$VM/home/" 2>/dev/null
   fi
@@ -146,7 +151,8 @@ chosen_agents() {
 }
 
 in_vm() {
-  local limits=()
+  local limits=() android=()
+  [ ! -d "$VM/home/android-sdk" ] || android=(ANDROID_HOME=/root/android-sdk)
   [ "$LIMITED" = 0 ] || limits=(-b "$RUN/meminfo:/proc/meminfo")
   if cat "$CGROUP/cpu.pressure" >/dev/null 2>&1; then limits+=(-b "$CGROUP/cpu.pressure:/proc/pressure/cpu"); fi
   env -i --default-signal=INT,QUIT PROOT_TMP_DIR="$RUN" ${PROOT_NO_SECCOMP:+PROOT_NO_SECCOMP="$PROOT_NO_SECCOMP"} \
@@ -155,7 +161,7 @@ in_vm() {
     PATH=/root/.local/bin:/root/.cargo/bin:/root/.bun/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     NPM_CONFIG_PREFIX=/root/.local \
     OMP_NUM_THREADS="$CPUS" \
-    IS_SANDBOX=1 \
+    IS_SANDBOX=1 "${android[@]}" \
     T3CODE_HOME=/root/.t3 T3CODE_NO_BROWSER=1 T3CODE_SERVER_BROWSER_SANDBOX=0 \
     T3CODE_ENVIRONMENT_LABEL="${VM_NAME:-T3 VM}" T3CODE_ENVIRONMENT_MACHINE_KIND=cloud \
     T3_VERSION="${T3_VERSION:-latest}" AGENTS="$(chosen_agents)" \
