@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ $# = 0 ]; then
   pids=(); logs="$(mktemp -d)"; failed=0
-  for part in lifecycle failures ssh tools access clean stats; do "$0" "$part" > "$logs/$part" 2>&1 & pids+=($!); done
+  for part in lifecycle update failures ssh tools access clean stats; do "$0" "$part" > "$logs/$part" 2>&1 & pids+=($!); done
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   cat "$logs"/*; rm -rf -- "${logs:?}"
   [ "$failed" = 0 ] && echo "All passed." || echo "Some tests failed."
@@ -77,6 +77,8 @@ case "\$*" in
   --version) echo "t3 v9.9.9" ;;
   serve*) trap 'echo graceful > "$T/t3-stopped"; exit 0' TERM
     env > "$T/t3-env"; echo "Token: STARTUPTOKEN"; touch "$T/healthy"; while :; do sleep 0.1; done ;;
+  update*0.0.0) echo "ERROR no release"; echo "    at file.mjs:1"; exit 1 ;;
+  update*) { cat "\$0"; echo "# \$*"; } > "\$0.new"; chmod +x "\$0.new"; mv "\$0.new" "\$0" ;;
   "status --json") echo '{"connect": {"enabled": false}}' ;;
   "connect --for"*) printf 'noise\n{\n"status":"pending","code":"AB-12","for":"y***@example.com"\n}\n' ;;
   "connect request status"*) printf '{"status":"%s","code":"AB-12","for":"y***@example.com"}\n' "\$(cat "$T/request" 2>/dev/null || echo pending)" ;;
@@ -169,6 +171,37 @@ else check "compiles vm/diskspace.c" false; fi
 echo "# sudo stand-in"
 check "sudo runs the command" test "$("$ROOT/vm/sudo" -E -u root A=1 sh -c 'echo $A')" = 1
 check "sudo passes on failure" bash -c '! "$0" -- false' "$ROOT/vm/sudo"
+}
+
+part_update() {
+echo "# update"
+count() { local i; for ((i = 0; i < 100; i++)); do [ "$(grep -c -- "$2" "$1")" = "$3" ] && return 0; sleep 0.2; done; return 1; }
+update_inside() { HOME="$T/home/.vm/home" "$T/home/.vm/home/.local/bin/t3" update; }
+start update
+wait_for "$OUT" "T3 Code is ready"
+say "update 0.0.0"
+check "says when an update fails" wait_for "$OUT" "T3 Code was not updated"
+check "hides the stack trace" lacks "$OUT" "at file.mjs"
+sleep 3; check "keeps running then" count "$T/t3-calls" ^serve 1
+say "'/root/.local/bin/t3' update --base-dir '/root/.t3' 0.1.18"
+check "accepts the command T3 Code shows" wait_for "$T/t3-calls" "update --base-dir /root/.t3 0.1.18"
+check "restarts into the new version" count "$T/t3-calls" ^serve 2
+check "stops the old one cleanly" test -e "$T/t3-stopped"
+check "is ready again" count "$OUT" "T3 Code is ready" 2
+say update; check "updates without a version" count "$T/t3-calls" ^serve 3
+count "$OUT" "T3 Code is ready" 3
+update_inside
+check "notices an update made inside the VM" count "$T/t3-calls" ^serve 4
+count "$OUT" "T3 Code is ready" 4
+sleep 5; check "restarts only once per update" count "$T/t3-calls" ^serve 4
+say stop; finish; check "stops afterwards" test "$CODE" = 0
+start pinned T3_VERSION=1.2.3
+wait_for "$OUT" "T3 Code is ready"
+say update; check "respects a fixed version" wait_for "$OUT" "fixed to T3 Code 1.2.3"
+check "does not update then" lacks "$T/t3-calls" update
+update_inside
+check "warns that a fixed version comes back" wait_for "$OUT" "still says version 1.2.3"
+say stop; finish
 }
 
 part_failures() {

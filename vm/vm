@@ -413,6 +413,24 @@ stats() {
     }' <<<"$rows"
 }
 
+update() {
+  local launcher="$HOME/.local/bin/t3" before
+  case "${T3_VERSION:-latest}" in
+    latest|stable|nightly) ;;
+    *)
+      say "This server is fixed to T3 Code $T3_VERSION. Change T3 Code Version in the Startup tab and restart the server."
+      return 1 ;;
+  esac
+  exec 9> "$RUN/lock-update"
+  flock -n 9 || { say "An update is already running."; return 1; }
+  before="$(cat "$launcher" 2>/dev/null)"
+  if ! t3 update "$@" 2>&1 </dev/null | sed -u '/^ *at /d; /^ *$/d; /Run t3 to get started/d'; then
+    say "T3 Code was not updated."
+    return 1
+  fi
+  [ "$(cat "$launcher" 2>/dev/null)" = "$before" ] || say "T3 Code restarts now. Reconnecting can take a minute."
+}
+
 boot() {
   local name tools services
   mapfile -t tools < "$STATE/tools"
@@ -427,7 +445,7 @@ boot() {
 
 usage() {
   cat <<U
-Installs databases, languages and a browser in this VM, and shows T3 Code stats.
+Installs databases, languages and a browser in this VM. Shows T3 Code stats and updates T3 Code.
 
   vm list                 Show what is available, installed and running
   vm install <name>...    Install, and start it if it is a database
@@ -437,6 +455,7 @@ Installs databases, languages and a browser in this VM, and shows T3 Code stats.
   vm clean                Remove abandoned temporary files and old versions
   vm clean --dry-run      Only show what that would remove
   vm clean off|on         Turn the daily automatic cleanup off or on
+  vm update [version]     Update T3 Code and restart it. Interrupts running agents
   vm stats [days]         Show T3 Code activity, token use and cost, for example: vm stats 7
 
 Databases: $SERVICES
@@ -474,6 +493,7 @@ case "$action" in
   list|github) "$action" ;;
   clean) clean "$@" ;;
   stats) stats "$@" ;;
+  update) update "$@" ;;
   boot) boot "$@" ;;
   serve) serve "$1" ;;
   help|-h|--help) usage ;;
