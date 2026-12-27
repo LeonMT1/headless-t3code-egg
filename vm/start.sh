@@ -9,6 +9,7 @@ SYSTEM="$VM/system"
 LOG="$VM/t3.log"
 RUN="$(mktemp -d /tmp/t3vm.XXXXXX)" || exit 1
 T3_JOB=""
+T3_LAUNCHER=""
 SSH_JOB=""
 DISK_JOB=""
 DISK_NEXT=0
@@ -207,7 +208,10 @@ load_settings() {
   URL="${PUBLIC_URL:-http://${SERVER_IP:-127.0.0.1}:$PORT}"
 }
 
+t3_launcher() { cat "$VM/home/.local/bin/t3" 2>/dev/null; }
+
 start_t3() {
+  T3_LAUNCHER="$(t3_launcher)"
   : > "$LOG"
   chmod 600 "$LOG"
   # shellcheck disable=SC2016
@@ -274,6 +278,19 @@ restart_t3() {
   [ "$SSH_LISTEN" = "$old_listen" ] || start_ssh
   ready=0
   started=$SECONDS
+}
+
+restart_if_updated() {
+  local launcher
+  [ "$ready" = 1 ] || return 0
+  launcher="$(t3_launcher)"
+  [ -n "$launcher" ] && [ "$launcher" != "$T3_LAUNCHER" ] || return 0
+  say "T3 Code was updated."
+  case "${T3_VERSION:-latest}" in
+    latest|stable|nightly) ;;
+    *) say "WARNING: the Startup tab still says version $T3_VERSION, which the next server start installs again. Change it there." ;;
+  esac
+  restart_t3
 }
 
 stop_services() {
@@ -619,6 +636,7 @@ show_help() {
 [vm] Machine
   vm clean           Remove abandoned temporary files (also runs daily)
   vm clean --dry-run Only show what that would remove
+  update [version]   Update T3 Code and restart it, which interrupts running agents
   status             Show health, usage, databases and connection
   stats [days]       Show T3 Code activity, token use and cost, for example: stats 7
   logs               Show the last T3 Code log lines
@@ -638,6 +656,9 @@ handle() {
     access:ssh|access:direct) [ "$rest" != off ] && setup_answer "$command${rest:+ $rest}" && return ;;
     github:github) setup_answer yes; return ;;
   esac
+  case "${command//\'/}" in
+    t3|*/t3) case "$rest" in update|update\ *) command=update; rest="${rest#update}"; rest="${rest//\'/}" ;; esac ;;
+  esac
   case "$command" in
     '') ;;
     help) show_help ;;
@@ -653,6 +674,9 @@ handle() {
       read -ra words <<<"${rest//,/ }"
       in_vm /opt/t3vm/vm "${words[@]}" </dev/null & ;;
     github) in_vm /opt/t3vm/vm github </dev/null & ;;
+    update)
+      read -ra words <<<"$rest"
+      in_vm /opt/t3vm/vm update "${words[@]}" </dev/null & ;;
     status) show_status & ;;
     stats)
       read -ra words <<<"$rest"
@@ -721,6 +745,7 @@ while :; do
   fi
   [ "$LIMITED" = 0 ] || write_meminfo
   update_disk
+  restart_if_updated
   clean_daily
   serve_requests
   setup_tick
